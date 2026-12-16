@@ -53,8 +53,8 @@ async def start_health_server() -> web.AppRunner:
         return web.Response(text="OK")
 
     app = web.Application()
+    # add_get also registers HEAD automatically (UptimeRobot may use HEAD).
     app.router.add_get("/", health)
-    app.router.add_head("/", health)
     app.router.add_get("/health", health)
 
     runner = web.AppRunner(app)

@@ -1,9 +1,12 @@
 """ZONENOXBOT main application entry point."""
 
 import asyncio
+import os
+
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiohttp import web
 
 from config import get_settings
 from database.connection import db_manager
@@ -42,10 +45,34 @@ from utils.logger import get_logger, setup_logging
 from utils.session import SessionManager
 
 
+async def start_health_server() -> web.AppRunner:
+    """Tiny HTTP server so Render's free Web Service detects an open port
+    and UptimeRobot has something to ping."""
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.Response(text="OK")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_head("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    return runner
+
+
 async def main() -> None:
     settings = get_settings()
     setup_logging(settings.log_level)
     logger = get_logger("bot")
+
+    # Start the health server FIRST so Render finds the port quickly.
+    health_runner = await start_health_server()
+    logger.info("health_server_started", port=int(os.environ.get("PORT", "10000")))
 
     if not settings.bot_token:
         raise RuntimeError("BOT_TOKEN is not set. Please configure .env before starting ZONENOXBOT.")
@@ -145,6 +172,7 @@ async def main() -> None:
     finally:
         await bot.session.close()
         await db_manager.close()
+        await health_runner.cleanup()
         logger.info("zonenoxbot_stopped")
 
 

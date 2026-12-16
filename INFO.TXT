@@ -1,0 +1,134 @@
+================================================================================
+ZONENOXBOT — COMPLETE PROJECT ARCHITECTURE & HANDOFF REFERENCE (INFO.TXT)
+================================================================================
+
+1. PROJECT OVERVIEW
+--------------------------------------------------------------------------------
+Name: ZONENOXBOT
+Type: Intelligent Telegram Media Search, TV Series Indexing & Automated File Delivery Platform
+Access Model: 100% FREE (NO memberships, NO subscriptions, NO tokens, NO payments)
+Stack:
+  - Python 3.12+
+  - aiogram 3.x (Bot API, Inline Keyboards, Inline Mode, Group Mentions)
+  - MongoDB (Motor async driver, 16 collections with compound & text indexes)
+  - Redis (redis.asyncio for Search Session State, Search Cache, Rate Limiting, Delivery Locks)
+  - RapidFuzz (Fuzzy string matching, token-set ratio, character-dedup matching)
+  - Pyrogram + TgCrypto (Optional historical bulk indexing of authorized sources)
+  - Docker & Docker Compose
+
+2. COMPLETE FOLDER STRUCTURE
+--------------------------------------------------------------------------------
+ZONEBOT/
+├── bot.py                          # Main entry point: wires DB, Redis, services, middlewares, routers
+├── config.py                       # Pydantic BaseSettings loading .env variables
+├── requirements.txt                # Python dependencies
+├── Dockerfile                      # Production Python 3.12-slim container
+├── docker-compose.yml              # Orchestrates bot + mongo:7 + redis:7-alpine
+├── .env.example                    # Template environment variables
+├── INFO.TXT                        # This complete architecture & handoff file
+├── README.md                       # Deployment, BotFather, Super Admin, & Troubleshooting guide
+│
+├── database/
+│   ├── __init__.py
+│   ├── connection.py               # DatabaseManager: Motor + Redis connections & index creation (16 collections)
+│   ├── users.py                    # UserRepository: users & delegated admins CRUD, ban status, stats
+│   ├── shows.py                    # ShowRepository: canonical shows, aliases, search counts, text search
+│   ├── seasons.py                  # SeasonRepository: independent per-show seasons
+│   ├── episodes.py                 # EpisodeRepository: independent per-season episodes & media_versions
+│   ├── media.py                    # MediaRepository: media records, composite identity, dynamic filter queries
+│   ├── sources.py                  # SourceRepository: authorized source channels/groups & sync progress
+│   └── statistics.py               # StatisticsRepository: searches, downloads, force_join, groups, settings, logs, jobs
+│
+├── services/
+│   ├── __init__.py
+│   ├── title_normalizer.py         # normalize_title, compact_title, dedup_chars, tokenize_title
+│   ├── query_parser.py             # ParsedQuery & parse_query: extracts title, season, episode, part, year, lang, quality, format
+│   ├── fuzzy_matcher.py            # score_title_match: RapidFuzz + compact + dedup hierarchical scoring
+│   ├── metadata_extractor.py       # extract_metadata: parses filenames/captions, confidence & unclassified flagging
+│   ├── search_engine.py            # SearchEngine: strict season/episode/part constraints + hierarchical ranking
+│   ├── indexing.py                 # IndexingService: live & Pyrogram bulk indexing with composite episodic identity
+│   ├── source_manager.py           # SourceManager: verifies bot access to Telegram channels/groups & registers sources
+│   ├── delivery.py                 # DeliveryService: force-join safe, duplicate-lock protected file_id delivery
+│   ├── permissions.py              # PermissionService & ALL_PERMISSIONS RBAC enforcement
+│   ├── force_join.py               # ForceJoinService: multi-channel membership verification
+│   └── broadcast.py                # BroadcastService: rate-limited HTML broadcast to active users/groups
+│
+├── keyboards/
+│   ├── __init__.py
+│   ├── user.py                     # Main menu, search results pagination, media details, force-join, back/home
+│   ├── seasons.py                  # Paginated Season Browser (dynamic 20/page: 1-20, 21-40, 41-60...)
+│   ├── episodes.py                 # Paginated Episode Browser (dynamic 20/page, sorted numerically)
+│   ├── filters.py                  # 9-category paginated Filter System + Apply / Reset / Back
+│   ├── admin.py                    # Admin dashboard keyboard filtered by user permissions
+│   └── super_admin.py              # Super Admin dashboard, source management, force-join, admin RBAC keyboards
+│
+├── handlers/
+│   ├── __init__.py
+│   ├── start.py                    # /start, /help, Home, Help, Search Prompt callbacks
+│   ├── search.py                   # Private text search, loading indicator, pagination, force-join verify
+│   ├── seasons.py                  # Season browser callback handler
+│   ├── episodes.py                 # Episode browser & multi-version selector handler
+│   ├── filters.py                  # Dynamic DB-backed filter category & combination handler
+│   ├── media_details.py            # Media details page & Back navigation stack restoration
+│   ├── delivery.py                 # Download/Get File handler with Force Join gate
+│   ├── account.py                  # /account & My Account (FREE Unlimited)
+│   ├── trending.py                 # Trending shows discovery
+│   ├── group_search.py             # @ZONENOXBOT group mention search & InlineQuery mode
+│   ├── admin.py                    # /admin panel & permission-gated handlers
+│   └── super_admin.py              # /superadmin panel, source/FJ/admin/settings/health & channel_post auto-indexing
+│
+├── middlewares/
+│   ├── __init__.py
+│   ├── auth.py                     # User upsert, ban enforcement, maintenance mode gate
+│   ├── rate_limit.py               # Redis-backed anti-spam rate limiter (with in-memory fallback)
+│   └── logging.py                  # Structured incoming message/callback logging
+│
+├── utils/
+│   ├── __init__.py
+│   ├── logger.py                   # Structlog configuration
+│   ├── helpers.py                  # escape_html, format_file_size, file_size_bucket, utc_now
+│   ├── pagination.py               # paginate_sequence, compute_range_label (no hardcoded limits)
+│   └── session.py                  # SessionManager & SearchSession (Redis + in-memory fallback)
+│
+└── tests/
+    ├── test_search_engine.py       # All 12 required search queries + pagination, filters, parts, metadata tests
+    └── test_services_and_ui.py     # Pagination, session Back stack, RBAC permissions, indexing & deduplication tests
+
+3. DATABASE COLLECTIONS (16 TOTAL)
+--------------------------------------------------------------------------------
+1. users          - user_id (unique), username, first_name, is_banned, joined_at, total_searches, total_downloads
+2. admins         - user_id (unique), permissions[], status, added_by
+3. media          - media_id (unique), show_id, season_number, episode_number, part_label, title, normalized_title,
+                    original_filename, category, year, language, quality, file_size, file_format,
+                    telegram_file_id, telegram_file_unique_id, source_ids[], source_message_ids[],
+                    availability_status, metadata_confidence, is_unclassified
+4. shows          - show_id (unique), canonical_title, normalized_title, aliases[], category, available_seasons[]
+5. seasons        - season_id (unique), show_id + season_number (unique), available_episodes[]
+6. episodes       - episode_id (unique), show_id + season_number + episode_number (unique), media_versions[]
+7. sources        - source_id (unique), title, source_type, enabled, indexed_count, last_synced_at
+8. force_join     - channel_id (unique), title, invite_link, enabled, verified_count
+9. groups         - chat_id (unique), title, enabled
+10. downloads     - user_id, media_id, show_id, season_number, episode_number, status, downloaded_at
+11. searches      - user_id, raw_query, normalized_query, show_id, season_number, episode_number, results_count
+12. broadcasts    - text, total, sent, failed, created_at
+13. bot_settings  - key (unique), value (e.g., force_join_enabled, maintenance_mode)
+14. activity_logs - actor_id, action, target, details, created_at
+15. indexing_jobs - job_id (unique), source_id, status, processed, indexed, duplicates, errors, last_message_id
+16. title_aliases - alias_normalized (unique), alias_raw, show_id
+
+4. CRITICAL SEARCH ENGINE & INDEXING RULES FOR FUTURE AI MAINTAINERS
+--------------------------------------------------------------------------------
+- NEVER confuse episodes across seasons: Episode 1 of Season 20 and Episode 1 of Season 19
+  have separate composite identities: (show_id, season_number, episode_number, file_version).
+- NEVER return wrong seasons or episodes when a constraint is parsed (e.g. "bigg boss s20"
+  must ONLY return Season 20, NEVER Season 2 or Season 21).
+- Normalize episode numbers as integers (E01 == E1 == Episode 1).
+- "big boss 20" (trailing number without S/Season) resolves to Season 20 unless an exact
+  show title literally ends with that number (e.g. "Big Hero 6").
+- Multi-part movies (e.g. "KGF Chapter 1", "KGF Chapter 2") must remain separate show/media
+  entries and be grouped cleanly on general search ("kgf") or filtered strictly on ("kgf chaptr 2").
+- Router registration order in bot.py matters: super_admin.router MUST be registered before
+  search.router, and handle_admin_inputs raises SkipHandler() when session.awaiting_input is None.
+- Never add payment, subscription, token, or premium features. ZONENOXBOT is 100% FREE.
+
+================================================================================

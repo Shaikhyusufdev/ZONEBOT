@@ -1,0 +1,142 @@
+"""Authorized file delivery service with duplicate request protection."""
+
+from dataclasses import dataclass
+from typing import Any, Optional
+from aiogram import Bot
+
+from database.media import MediaRepository
+from database.statistics import StatisticsRepository
+from database.users import UserRepository
+from utils.helpers import escape_html, format_file_size
+from utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+@dataclass
+class DeliveryResult:
+    success: bool
+    message: str
+    media_id: str
+
+
+class DeliveryService:
+    def __init__(
+        self,
+        media_repo: MediaRepository,
+        users_repo: UserRepository,
+        stats_repo: StatisticsRepository,
+        redis_client: Optional[Any] = None,
+    ):
+        self.media_repo = media_repo
+        self.users_repo = users_repo
+        self.stats_repo = stats_repo
+        self.redis = redis_client
+        self._inflight: set[str] = set()
+
+    async def _acquire_lock(self, user_id: int, media_id: str) -> bool:
+        key = f"zonenox:deliver:{user_id}:{media_id}"
+        if self.redis is not None:
+            try:
+                acquired = await self.redis.set(key, "1", ex=5, nx=True)
+                return bool(acquired)
+            except Exception:
+                pass
+        if key in self._inflight:
+            return False
+        self._inflight.add(key)
+        return True
+
+    async def _release_lock(self, user_id: int, media_id: str) -> None:
+        key = f"zonenox:deliver:{user_id}:{media_id}"
+        if self.redis is not None:
+            try:
+                await self.redis.delete(key)
+            except Exception:
+                pass
+        self._inflight.discard(key)
+
+    def build_caption(self, media: dict) -> str:
+        title = escape_html(media.get("title", "Media"))
+        lines = [f"🎬 <b>{title}</b>"]
+        if media.get("season_number") is not None:
+            lines.append(f"📺 <b>Season:</b> {media['season_number']}")
+        if media.get("episode_number") is not None:
+            lines.append(f"🎞 <b>Episode:</b> {media['episode_number']}")
+        if media.get("language"):
+            lines.append(f"🌐 <b>Language:</b> {escape_html(media['language'])}")
+        if media.get("quality"):
+            lines.append(f"📺 <b>Quality:</b> {escape_html(media['quality'])}")
+        if media.get("file_size"):
+            lines.append(f"💾 <b>Size:</b> {format_file_size(media['file_size'])}")
+        lines.append("\n✅ <i>Delivered via ZONENOXBOT (FREE ACCESS)</i>")
+        return "\n".join(lines)
+
+    async def deliver_media(self, bot: Bot, chat_id: int, user_id: int, media_id: str) -> DeliveryResult:
+        if not await self._acquire_lock(user_id, media_id):
+            return DeliveryResult(
+                success=False,
+                message="⏳ Your file request is already being processed. Please wait a moment.",
+                media_id=media_id,
+            )
+
+        try:
+            media = await self.media_repo.get_by_id(media_id)
+            if not media or media.get("availability_status") != "available":
+                return DeliveryResult(
+                    success=False,
+                    message="❌ This media file is currently unavailable.",
+                    media_id=media_id,
+                )
+
+            caption = self.build_caption(media)
+            file_id = media.get("telegram_file_id")
+
+            if file_id:
+                try:
+                    await bot.send_document(chat_id=chat_id, document=file_id, caption=caption, parse_mode="HTML")
+                except Exception:
+                    # Fallback to send_video if file_id is a video type
+                    await bot.send_video(chat_id=chat_id, video=file_id, caption=caption, parse_mode="HTML")
+            elif media.get("source_ids") and media.get("source_message_ids"):
+                src_chat = media["source_ids"][0]
+                src_msg = media["source_message_ids"][0]
+                await bot.copy_message(
+                    chat_id=chat_id,
+                    from_chat_id=src_chat,
+                    message_id=src_msg,
+                    caption=caption,
+                    parse_mode="HTML",
+                )
+            else:
+                return DeliveryResult(
+                    success=False,
+                    message="❌ No valid Telegram file reference found for this record.",
+                    media_id=media_id,
+                )
+
+            await self.media_repo.increment_downloads(media_id)
+            await self.users_repo.increment_downloads(user_id)
+            await self.stats_repo.log_download(
+                user_id=user_id,
+                media_id=media_id,
+                show_id=media.get("show_id"),
+                season_number=media.get("season_number"),
+                episode_number=media.get("episode_number"),
+                status="delivered",
+            )
+            return DeliveryResult(success=True, message="✅ File delivered!", media_id=media_id)
+        except Exception as exc:
+            logger.error("file_delivery_failed", media_id=media_id, user_id=user_id, error=str(exc))
+            await self.stats_repo.log_download(
+                user_id=user_id,
+                media_id=media_id,
+                status="failed",
+            )
+            return DeliveryResult(
+                success=False,
+                message="❌ Failed to deliver file. Please verify the bot has access or try again later.",
+                media_id=media_id,
+            )
+        finally:
+            await self._release_lock(user_id, media_id)

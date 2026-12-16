@@ -20,6 +20,7 @@ from database.users import UserRepository
 from handlers import (
     account,
     admin,
+    bulk_index,
     delivery,
     episodes,
     filters,
@@ -80,6 +81,28 @@ async def main() -> None:
     await db_manager.connect()
     db = db_manager.db
     redis_client = db_manager.redis
+
+    # Optional Pyrogram user client for historical bulk indexing
+    pyro_client = None
+    if settings.pyrogram_session_string:
+        try:
+            from pyrogram import Client as PyroClient  # imported lazily (needs a running loop)
+
+            pyro_client = PyroClient(
+                "indexer",
+                api_id=int(os.environ["API_ID"]),
+                api_hash=os.environ["API_HASH"],
+                session_string=settings.pyrogram_session_string,
+                in_memory=True,
+            )
+            await pyro_client.start()
+            # Warm the peer cache so source channels can be resolved by ID.
+            async for _ in pyro_client.get_dialogs():
+                pass
+            logger.info("pyrogram_indexer_started")
+        except Exception as exc:
+            logger.error("pyrogram_indexer_failed", error=str(exc))
+            pyro_client = None
 
     # Repositories
     users_repo = UserRepository(db)
@@ -142,6 +165,7 @@ async def main() -> None:
             "source_manager": source_manager,
             "indexing_service": indexing_service,
             "broadcast_service": broadcast_service,
+            "pyro_client": pyro_client,
         }
     )
 
@@ -156,6 +180,7 @@ async def main() -> None:
         account.router,
         trending.router,
         admin.router,
+        bulk_index.router,  # must be before super_admin (overrides sa:bulk_index)
         super_admin.router,
         seasons.router,
         episodes.router,
@@ -171,6 +196,11 @@ async def main() -> None:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()
+        if pyro_client is not None:
+            try:
+                await pyro_client.stop()
+            except Exception:
+                pass
         await db_manager.close()
         await health_runner.cleanup()
         logger.info("zonenoxbot_stopped")

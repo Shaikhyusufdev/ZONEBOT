@@ -128,7 +128,7 @@ class DatabaseManager:
             [("show_id", ASCENDING), ("season_number", ASCENDING), ("episode_number", ASCENDING)],
             name="media_show_season_ep_idx",
         )
-                # The text index must ignore the `language` field (values like "Hindi"
+        # The text index must ignore the `language` field (values like "Hindi"
         # are not valid MongoDB text-search languages and make inserts fail).
         _media_text_opts = {"default_language": "none", "language_override": "text_lang_unused"}
         _info = await self.db.media.index_information()
@@ -139,6 +139,24 @@ class DatabaseManager:
             [("title", TEXT), ("normalized_title", TEXT), ("original_filename", TEXT)],
             name="media_text_idx",
             **_media_text_opts,
+        )
+        await self.db.media.create_index([("languages", ASCENDING)])
+        # One-time backfill for older docs that only have the `language` string.
+        await self.db.media.update_many(
+            {"languages": {"$exists": False}},
+            [
+                {
+                    "$set": {
+                        "languages": {
+                            "$cond": [
+                                {"$in": [{"$ifNull": ["$language", "Unknown"]}, ["", "Unknown"]]},
+                                [],
+                                [{"$ifNull": ["$language", "Unknown"]}],
+                            ]
+                        }
+                    }
+                }
+            ],
         )
 
         # 7. sources

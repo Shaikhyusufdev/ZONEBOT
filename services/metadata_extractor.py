@@ -102,11 +102,15 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
             working = re.sub(rf"\b{re.escape(rtype)}\b", " ", working, flags=re.IGNORECASE)
             break
 
-    # 6. Language
+    # 6. Language (collect ALL languages, e.g. "Hindi + Tamil")
     lang_pattern = r"\b(" + "|".join(re.escape(k) for k in sorted(LANGUAGE_ALIASES.keys(), key=len, reverse=True)) + r")\b"
-    lm = re.search(lang_pattern, full_text, flags=re.IGNORECASE)
-    if lm:
-        language = LANGUAGE_ALIASES.get(lm.group(1).lower(), "Unknown")
+    found_languages: list = []
+    for lm in re.finditer(lang_pattern, full_text, flags=re.IGNORECASE):
+        lang_name = LANGUAGE_ALIASES.get(lm.group(1).lower())
+        if lang_name and lang_name not in found_languages:
+            found_languages.append(lang_name)
+    if found_languages:
+        language = " + ".join(found_languages)
         working = re.sub(lang_pattern, " ", working, flags=re.IGNORECASE)
 
     # 7. Year

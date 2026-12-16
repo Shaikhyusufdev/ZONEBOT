@@ -20,6 +20,17 @@ def _size_bucket_query(bucket: str) -> Dict[str, Any]:
     return mapping.get(bucket, {})
 
 
+def _split_languages(language: Any) -> List[str]:
+    """'Hindi + Tamil' -> ['Hindi', 'Tamil']; 'Unknown' / empty -> []."""
+    if not language:
+        return []
+    if isinstance(language, (list, tuple)):
+        parts = [str(p).strip() for p in language]
+    else:
+        parts = [p.strip() for p in str(language).split("+")]
+    return [p for p in parts if p and p.lower() != "unknown"]
+
+
 class MediaRepository:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.col = db.media
@@ -66,6 +77,7 @@ class MediaRepository:
             "year": record.get("year"),
             "release_date": record.get("release_date"),
             "language": record.get("language", "Unknown"),
+            "languages": record.get("languages") or _split_languages(record.get("language")),
             "quality": record.get("quality", "Unknown"),
             "release_type": record.get("release_type"),
             "file_size": record.get("file_size", 0),
@@ -127,7 +139,8 @@ class MediaRepository:
             if filters.get("year") is not None:
                 query["year"] = int(filters["year"])
             if filters.get("language"):
-                query["language"] = filters["language"]
+                # `languages` is a list; equality matches any element.
+                query["languages"] = filters["language"]
             if filters.get("quality"):
                 query["quality"] = filters["quality"]
             if filters.get("category"):
@@ -162,6 +175,8 @@ class MediaRepository:
         base_query: Optional[Dict[str, Any]] = None,
     ) -> List[Any]:
         query = dict(base_query or {"availability_status": "available"})
+        if field == "language":
+            field = "languages"  # distinct() on an array returns each element
         values = await self.col.distinct(field, query)
         cleaned = [v for v in values if v is not None and v != ""]
         try:

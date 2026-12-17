@@ -344,3 +344,6 @@ def test_metadata_extractor():
 
     m3 = extract_metadata("Bigg.Boss.Special.Episode.mkv")
     assert m3.is_unclassified is True
+
+    m4 = extract_metadata("RRR.2022.Hindi.Tamil.Telugu.1080p.WEB-DL.mkv")
+    assert m4.language == "Hindi + Tamil + Telugu"

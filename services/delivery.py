@@ -72,6 +72,58 @@ class DeliveryService:
         lines.append("\n✅ <i>Delivered via ZONENOXBOT (FREE ACCESS)</i>")
         return "\n".join(lines)
 
+    async def _send_by_file_id(self, bot: Bot, chat_id: int, file_id: str, caption: str) -> None:
+        """Send using the stored Bot API file_id (works for files the BOT itself received)."""
+        try:
+            await bot.send_document(chat_id=chat_id, document=file_id, caption=caption, parse_mode="HTML")
+        except Exception:
+            # Fallback to send_video if file_id is a video type
+            await bot.send_video(chat_id=chat_id, video=file_id, caption=caption, parse_mode="HTML")
+
+    async def _copy_from_sources(self, bot: Bot, chat_id: int, media: dict, caption: str) -> bool:
+        """Copy the original message from a source channel.
+
+        Needed for files indexed by the Pyrogram USER account: their file_id is
+        bound to that account and cannot be used by the bot, but the bot can copy
+        the message if it is a member/admin of the source chat.
+
+        Index 0 of source_ids/source_message_ids is always the pair written
+        together on insert. Later entries are only trusted when both lists have
+        the same length (they are filled by independent $addToSet operations).
+        """
+        src_ids = media.get("source_ids") or []
+        msg_ids = media.get("source_message_ids") or []
+        if not src_ids or not msg_ids:
+            return False
+
+        pairs = [(src_ids[0], msg_ids[0])]
+        if len(src_ids) == len(msg_ids):
+            pairs += list(zip(src_ids[1:], msg_ids[1:]))
+
+        last_exc: Optional[Exception] = None
+        for src_chat, src_msg in pairs:
+            try:
+                await bot.copy_message(
+                    chat_id=chat_id,
+                    from_chat_id=src_chat,
+                    message_id=src_msg,
+                    caption=caption,
+                    parse_mode="HTML",
+                )
+                return True
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "copy_message_failed",
+                    media_id=media.get("media_id"),
+                    source_id=src_chat,
+                    source_message_id=src_msg,
+                    error=str(exc),
+                )
+        if last_exc is not None:
+            raise last_exc
+        return False
+
     async def deliver_media(self, bot: Bot, chat_id: int, user_id: int, media_id: str) -> DeliveryResult:
         if not await self._acquire_lock(user_id, media_id):
             return DeliveryResult(
@@ -91,24 +143,23 @@ class DeliveryService:
 
             caption = self.build_caption(media)
             file_id = media.get("telegram_file_id")
+            delivered = False
 
             if file_id:
                 try:
-                    await bot.send_document(chat_id=chat_id, document=file_id, caption=caption, parse_mode="HTML")
-                except Exception:
-                    # Fallback to send_video if file_id is a video type
-                    await bot.send_video(chat_id=chat_id, video=file_id, caption=caption, parse_mode="HTML")
-            elif media.get("source_ids") and media.get("source_message_ids"):
-                src_chat = media["source_ids"][0]
-                src_msg = media["source_message_ids"][0]
-                await bot.copy_message(
-                    chat_id=chat_id,
-                    from_chat_id=src_chat,
-                    message_id=src_msg,
-                    caption=caption,
-                    parse_mode="HTML",
-                )
-            else:
+                    await self._send_by_file_id(bot, chat_id, file_id, caption)
+                    delivered = True
+                except Exception as exc:
+                    logger.warning(
+                        "file_id_send_failed_trying_copy",
+                        media_id=media_id,
+                        error=str(exc),
+                    )
+
+            if not delivered:
+                delivered = await self._copy_from_sources(bot, chat_id, media, caption)
+
+            if not delivered:
                 return DeliveryResult(
                     success=False,
                     message="❌ No valid Telegram file reference found for this record.",

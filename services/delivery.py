@@ -1,5 +1,6 @@
 """Authorized file delivery service with duplicate request protection."""
 
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 from aiogram import Bot
@@ -11,6 +12,25 @@ from utils.helpers import escape_html, format_file_size
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_URL_RE = re.compile(r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|www\.\S+)", re.IGNORECASE)
+_MENTION_RE = re.compile(r"@\w+")
+_JOIN_TAIL_RE = re.compile(r"\b(join|by|via|powered by|uploaded by)\b\s*[-:|]*\s*$", re.IGNORECASE)
+
+FOOTER = (
+    "\n✅ <i>Delivered via ZONENOXBOT (FREE ACCESS)</i>\n"
+    'BY - <a href="https://t.me/+iIDgY8sP6i9hOTQ1">NOXHUB</a> '
+    'JOIN - <a href="https://t.me/+JjP7cTIcq1ZmMDA1">CHAT GROUP</a>'
+)
+
+
+def clean_promo_text(text: str) -> str:
+    """Remove links, @mentions and trailing 'join/by' leftovers from DB text."""
+    text = _URL_RE.sub(" ", text or "")
+    text = _MENTION_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -|:•")
+    text = _JOIN_TAIL_RE.sub("", text).strip(" -|:•")
+    return text
 
 
 @dataclass
@@ -57,7 +77,7 @@ class DeliveryService:
         self._inflight.discard(key)
 
     def build_caption(self, media: dict) -> str:
-        title = escape_html(media.get("title", "Media"))
+        title = escape_html(clean_promo_text(media.get("title", "")) or "Media")
         lines = [f"🎬 <b>{title}</b>"]
         if media.get("season_number") is not None:
             lines.append(f"📺 <b>Season:</b> {media['season_number']}")
@@ -69,7 +89,7 @@ class DeliveryService:
             lines.append(f"📺 <b>Quality:</b> {escape_html(media['quality'])}")
         if media.get("file_size"):
             lines.append(f"💾 <b>Size:</b> {format_file_size(media['file_size'])}")
-        lines.append("\n✅ <i>Delivered via ZONENOXBOT (FREE ACCESS)</i>")
+            lines.append(FOOTER)
         return "\n".join(lines)
 
     async def _send_by_file_id(self, bot: Bot, chat_id: int, file_id: str, caption: str) -> None:

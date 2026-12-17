@@ -21,6 +21,17 @@ WELCOME_TEXT = (
     "• <code>kgf chapter 2</code>"
 )
 
+
+async def get_welcome_text(db) -> str:
+    try:
+        doc = await db.bot_texts.find_one({"_id": "welcome"})
+        if doc and doc.get("text"):
+            return doc["text"]
+    except Exception:
+        pass
+    return WELCOME_TEXT
+
+
 HELP_TEXT = (
     "❓ <b>ZONENOXBOT HELP GUIDE</b>\n\n"
     "🔍 <b>Natural Search:</b>\n"
@@ -42,6 +53,7 @@ async def cmd_start(
     message: Message,
     permissions: PermissionService,
     sessions: SessionManager,
+    db,
 ) -> None:
     user_id = message.from_user.id
     session = await sessions.get(user_id)
@@ -53,7 +65,7 @@ async def cmd_start(
     is_super = permissions.is_super_admin(user_id)
     is_adm = await permissions.is_admin(user_id)
     await message.answer(
-        WELCOME_TEXT,
+        await get_welcome_text(db),
         reply_markup=main_menu_keyboard(is_admin=is_adm, is_super_admin=is_super),
         parse_mode="HTML",
     )
@@ -69,6 +81,7 @@ async def cb_home(
     callback: CallbackQuery,
     permissions: PermissionService,
     sessions: SessionManager,
+    db,
 ) -> None:
     user_id = callback.from_user.id
     session = await sessions.get(user_id)
@@ -79,7 +92,7 @@ async def cb_home(
     is_super = permissions.is_super_admin(user_id)
     is_adm = await permissions.is_admin(user_id)
     await callback.message.edit_text(
-        WELCOME_TEXT,
+        await get_welcome_text(db),
         reply_markup=main_menu_keyboard(is_admin=is_adm, is_super_admin=is_super),
         parse_mode="HTML",
     )

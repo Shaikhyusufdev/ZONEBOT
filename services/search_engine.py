@@ -90,7 +90,7 @@ class SearchEngine:
             merged_filters["category"] = parsed.category
 
         # Load candidate shows
-        all_shows = await self.shows_repo.list_all_shows(limit=2000)
+        all_shows = await self.shows_repo.find_candidates(parsed.title or raw_query)
 
         # Resolve ambiguous trailing number (e.g., "big boss 20")
         effective_season = merged_filters.get("season", parsed.season)
@@ -129,7 +129,10 @@ class SearchEngine:
                 candidate_normalized=show.get("normalized_title"),
                 aliases=show.get("aliases", []),
             )
-            if ms.exact_match or ms.normalized_match or ms.alias_match or ms.fuzzy_score >= min_fuzzy_threshold:
+            if (
+                ms.exact_match or ms.normalized_match or ms.alias_match
+                or ms.fuzzy_score >= min_fuzzy_threshold or ms.token_score >= 95.0
+            ):
                 scored_shows.append((show, ms))
 
         scored_shows.sort(key=lambda pair: (pair[1].combined_score, pair[0].get("search_count", 0)), reverse=True)
@@ -228,8 +231,8 @@ class SearchEngine:
         seasons = await self.seasons_repo.get_seasons_for_show(top_show["show_id"])
         if seasons:
             items = []
-            for s, ms in scored_shows[:5]:
-                if not (ms.normalized_match or ms.alias_match or ms.fuzzy_score >= 75.0):
+            for s, ms in scored_shows[:8]:
+                if not (ms.normalized_match or ms.alias_match or ms.fuzzy_score >= 75.0 or ms.token_score >= 95.0):
                     continue
                 s_seasons = await self.seasons_repo.get_seasons_for_show(s["show_id"])
                 s_nums = sorted([sn["season_number"] for sn in s_seasons], reverse=True)

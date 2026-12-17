@@ -103,15 +103,29 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
             break
 
     # 6. Language (collect ALL languages, e.g. "Hindi + Tamil")
+        # 6. Language (collect ALL languages, e.g. "Hindi + Tamil")
     lang_pattern = r"\b(" + "|".join(re.escape(k) for k in sorted(LANGUAGE_ALIASES.keys(), key=len, reverse=True)) + r")\b"
+
+    def _valid_lang(text: str, m: "re.Match") -> bool:
+        # Short aliases (ben, tel, mal, tam...) at the very start are title words, e.g. "Ben 10"
+        alias = m.group(1).lower()
+        return not (len(alias) <= 3 and not text[:m.start()].strip())
+
     found_languages: list = []
     for lm in re.finditer(lang_pattern, full_text, flags=re.IGNORECASE):
+        if not _valid_lang(full_text, lm):
+            continue
         lang_name = LANGUAGE_ALIASES.get(lm.group(1).lower())
         if lang_name and lang_name not in found_languages:
             found_languages.append(lang_name)
     if found_languages:
         language = " + ".join(found_languages)
-        working = re.sub(lang_pattern, " ", working, flags=re.IGNORECASE)
+        working = re.sub(
+            lang_pattern,
+            lambda m: " " if _valid_lang(working, m) else m.group(0),
+            working,
+            flags=re.IGNORECASE,
+        )
 
     # 7. Year
     ym = re.search(r"\b(19\d{2}|20[0-4]\d)\b", full_text)
@@ -124,7 +138,7 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
 
     # 8. Strip common codec/audio tags from title
     working = re.sub(
-        r"\b(x264|x265|hevc|avc|h264|h265|10bit|8bit|aac|ac3|dts|atmos|esub|msub|nf|amzn|dsnp)\b",
+                r"\b(x264|x265|hevc|avc|h264|h265|10bit|8bit|aac|ac3|dts|atmos|esub|esubs|msub|nf|amzn|dsnp|dual|multi|audio|subs|hq|uncut|web|dl|rip)\b",
         " ",
         working,
         flags=re.IGNORECASE,

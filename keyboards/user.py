@@ -35,16 +35,12 @@ def search_results_keyboard(
         if itype == "show":
             show_id = item["show_id"]
             if item.get("available_seasons"):
-                top_s = item["available_seasons"][0]
+                n = len(item["available_seasons"])
                 builder.row(
                     InlineKeyboardButton(
-                        text=f"📂 Browse {item['title']} Seasons",
+                        text=f"📺 {item['title']} • {n} Season{'s' if n > 1 else ''}"[:60],
                         callback_data=f"seasons:open:{show_id}:1",
-                    ),
-                    InlineKeyboardButton(
-                        text=f"Open Season {top_s}",
-                        callback_data=f"episodes:open:{show_id}:{top_s}:1",
-                    ),
+                    )
                 )
             else:
                 builder.row(

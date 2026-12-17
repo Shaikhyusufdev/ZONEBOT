@@ -1,9 +1,13 @@
 """Show repository operations."""
 
+import time
 import uuid
 from typing import Any, Dict, List, Optional
-from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from motor.motor_asyncio import AsyncIOMotorDatabase
+from rapidfuzz import fuzz, process
+
+from services.title_normalizer import normalize_title
 from utils.helpers import utc_now
 
 
@@ -11,6 +15,8 @@ class ShowRepository:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.col = db.shows
         self.aliases_col = db.title_aliases
+        self._cache_docs: List[Dict[str, Any]] = []
+        self._cache_ts: float = 0.0
 
     async def upsert_show(
         self,
@@ -50,6 +56,7 @@ class ShowRepository:
             "updated_at": now,
         }
         await self.col.insert_one(doc)
+        self._cache_ts = 0.0  # naya show aaya, cache refresh ho
         return doc
 
     async def add_season_to_show(self, show_id: str, season_number: int) -> None:
@@ -66,6 +73,36 @@ class ShowRepository:
 
     async def list_all_shows(self, limit: int = 1000) -> List[Dict[str, Any]]:
         return await self.col.find({}).to_list(length=limit)
+
+    async def _all_cached(self) -> List[Dict[str, Any]]:
+        if self._cache_docs and (time.time() - self._cache_ts) < 120:
+            return self._cache_docs
+        proj = {
+            "show_id": 1, "canonical_title": 1, "normalized_title": 1, "aliases": 1,
+            "category": 1, "year": 1, "part_label": 1, "search_count": 1,
+            "available_seasons": 1, "featured": 1,
+        }
+        self._cache_docs = await self.col.find({}, proj).to_list(length=200000)
+        self._cache_ts = time.time()
+        return self._cache_docs
+
+    async def find_candidates(self, query: str, limit: int = 1500) -> List[Dict[str, Any]]:
+        """Fast candidate shortlist: substring token hits + fuzzy (typo) hits."""
+        docs = await self._all_cached()
+        q = normalize_title(query)
+        if not q:
+            return docs[:limit]
+        tokens = [t for t in q.split() if len(t) >= 2]
+        picked: Dict[str, Dict[str, Any]] = {}
+        names = []
+        for d in docs:
+            nt = d.get("normalized_title", "") or ""
+            names.append(nt)
+            if tokens and any(t in nt for t in tokens):
+                picked[d["show_id"]] = d
+        for _name, _score, idx in process.extract(q, names, scorer=fuzz.WRatio, limit=150, score_cutoff=60):
+            picked.setdefault(docs[idx]["show_id"], docs[idx])
+        return list(picked.values())[:limit]
 
     async def search_text(self, query: str, limit: int = 30) -> List[Dict[str, Any]]:
         try:

@@ -26,11 +26,13 @@ from handlers import (
     filters,
     group_search,
     media_details,
+    quick_filters,
     search,
     seasons,
     start,
     super_admin,
     trending,
+    welcome_admin,
 )
 from middlewares.auth import AuthMiddleware
 from middlewares.logging import LoggingMiddleware
@@ -54,7 +56,6 @@ async def start_health_server() -> web.AppRunner:
         return web.Response(text="OK")
 
     app = web.Application()
-    # add_get also registers HEAD automatically (UptimeRobot may use HEAD).
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
 
@@ -71,7 +72,6 @@ async def main() -> None:
     setup_logging(settings.log_level)
     logger = get_logger("bot")
 
-    # Start the health server FIRST so Render finds the port quickly.
     health_runner = await start_health_server()
     logger.info("health_server_started", port=int(os.environ.get("PORT", "10000")))
 
@@ -82,11 +82,10 @@ async def main() -> None:
     db = db_manager.db
     redis_client = db_manager.redis
 
-    # Optional Pyrogram user client for historical bulk indexing
     pyro_client = None
     if settings.pyrogram_session_string:
         try:
-            from pyrogram import Client as PyroClient  # imported lazily (needs a running loop)
+            from pyrogram import Client as PyroClient
 
             pyro_client = PyroClient(
                 "indexer",
@@ -96,7 +95,6 @@ async def main() -> None:
                 in_memory=True,
             )
             await pyro_client.start()
-            # Warm the peer cache so source channels can be resolved by ID.
             async for _ in pyro_client.get_dialogs():
                 pass
             logger.info("pyrogram_indexer_started")
@@ -104,7 +102,6 @@ async def main() -> None:
             logger.error("pyrogram_indexer_failed", error=str(exc))
             pyro_client = None
 
-    # Repositories
     users_repo = UserRepository(db)
     shows_repo = ShowRepository(db)
     seasons_repo = SeasonRepository(db)
@@ -113,7 +110,6 @@ async def main() -> None:
     sources_repo = SourceRepository(db)
     stats_repo = StatisticsRepository(db)
 
-    # Services
     sessions = SessionManager(redis_client=redis_client, ttl_seconds=settings.session_ttl_seconds)
     permissions = PermissionService(users_repo=users_repo)
     force_join = ForceJoinService(stats_repo=stats_repo)
@@ -147,9 +143,9 @@ async def main() -> None:
     )
     dp = Dispatcher()
 
-    # Dependency injection workflow data
     dp.workflow_data.update(
         {
+            "db": db,
             "users_repo": users_repo,
             "shows_repo": shows_repo,
             "seasons_repo": seasons_repo,
@@ -169,21 +165,21 @@ async def main() -> None:
         }
     )
 
-    # Middlewares
     dp.update.middleware(LoggingMiddleware())
     dp.update.middleware(AuthMiddleware(users_repo=users_repo, stats_repo=stats_repo))
     dp.update.middleware(RateLimitMiddleware(redis_client=redis_client))
 
-    # Routers (order matters for text catch-alls)
     dp.include_routers(
+        welcome_admin.router,  # start.router se pehle
         start.router,
         account.router,
         trending.router,
         admin.router,
-        bulk_index.router,  # must be before super_admin (overrides sa:bulk_index)
+        bulk_index.router,  # must be before super_admin
         super_admin.router,
         seasons.router,
         episodes.router,
+        quick_filters.router,  # filters.router se pehle
         filters.router,
         media_details.router,
         delivery.router,

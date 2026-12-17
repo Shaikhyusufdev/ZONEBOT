@@ -31,6 +31,7 @@ def super_admin_dashboard_keyboard() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="📋 Activity Logs", callback_data="sa:logs"),
         InlineKeyboardButton(text="🛠️ System Health", callback_data="sa:health"),
     )
+    builder.row(InlineKeyboardButton(text="✏️ Welcome Message", callback_data="sa:welcome"))
     builder.row(InlineKeyboardButton(text="🏠 Home", callback_data="nav:home"))
     return builder.as_markup()
 

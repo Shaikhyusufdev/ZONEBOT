@@ -34,8 +34,8 @@ CATEGORY_LABELS = {
 LANGUAGE_OPTIONS: List[Tuple[str, str]] = [
     ("Hindi", "Hindi"),
     ("English", "English"),
-    ("Multi Audio", "Multi Language"),  # stored value must match the database
-    ("Dual Audio", "Dual Language"),    # stored value must match the database
+    ("multi", "Multi Language"),
+    ("dual", "Dual Language"),
     ("Tamil", "Tamil"),
     ("Malayalam", "Malayalam"),
     ("Telugu", "Telugu"),

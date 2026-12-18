@@ -21,6 +21,7 @@ def _size_bucket_query(bucket: str) -> Dict[str, Any]:
 
 
 def _split_languages(language: Any) -> List[str]:
+    _HIGH_QUALITY_REGEX = r"^(2160p|4k|2k|uhd|4320p|8k)$"
     """'Hindi + Tamil' -> ['Hindi', 'Tamil']; 'Unknown' / empty -> []."""
     if not language:
         return []
@@ -138,11 +139,24 @@ class MediaRepository:
 
             if filters.get("year") is not None:
                 query["year"] = int(filters["year"])
-            if filters.get("language"):
+                lang = filters.get("language")
+            if lang == "dual":
+                # exactly 2 languages
+                query["languages.1"] = {"$exists": True}
+                query["languages.2"] = {"$exists": False}
+            elif lang == "multi":
+                # 3 or more languages
+                query["languages.2"] = {"$exists": True}
+            elif lang:
                 # `languages` is a list; equality matches any element.
-                query["languages"] = filters["language"]
-            if filters.get("quality"):
-                query["quality"] = filters["quality"]
+                query["languages"] = lang
+
+            qual = filters.get("quality")
+            if qual == "2160p":
+                # 2160p, 4K, 2K, UHD, 8K, 4320p (any case)
+                query["quality"] = {"$regex": _HIGH_QUALITY_REGEX, "$options": "i"}
+            elif qual:
+                query["quality"] = qual
             if filters.get("category"):
                 query["category"] = filters["category"]
             if filters.get("file_format"):

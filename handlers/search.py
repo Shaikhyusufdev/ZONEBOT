@@ -12,6 +12,7 @@ from config import get_settings
 from database.shows import ShowRepository
 from database.statistics import StatisticsRepository
 from database.users import UserRepository
+from keyboards import filter_panel as fp
 from keyboards.user import back_home_keyboard, force_join_keyboard, search_results_keyboard
 from services.force_join import ForceJoinService
 from services.search_engine import SearchEngine, SearchResponse
@@ -174,9 +175,12 @@ async def execute_search_and_reply(
     edit_message: Optional[Message] = None,
     page: int = 1,
     quiet: bool = False,
+    with_filter_panel: bool = False,
 ) -> None:
     """quiet=True: no loading message, and no reply at all when nothing is found
-    (used for plain-name triggers in groups)."""
+    (used for plain-name triggers in groups).
+    with_filter_panel=True: filter rows are attached below the results. They also
+    stay attached automatically when the edited message already had them."""
     if _fj_ok_until.get(user_id, 0.0) <= time.monotonic():
         fj = await force_join.check_user_membership(bot, user_id)
         if not fj.passed:
@@ -215,12 +219,25 @@ async def execute_search_and_reply(
     if resp.matched_show:
         session.selected_show_id = resp.matched_show.get("show_id")
         session.selected_show_title = resp.matched_show.get("canonical_title")
+    else:
+        # No show matched: don't keep the show of an older search selected.
+        session.selected_show_id = None
+        session.selected_show_title = None
     await sessions.save(session)
 
     text, page_items, cur_page, total_pages, has_prev, has_next = format_search_response(
         resp, page=page, page_size=settings.search_results_page_size
     )
     kb = search_results_keyboard(page_items, cur_page, total_pages, has_prev, has_next)
+
+    summary = fp.active_filters_lines(session.filters)
+    if summary:
+        text += f"\n\n🎛 <b>Active Filters:</b>\n{summary}"
+    panel_open = with_filter_panel or (
+        edit_message is not None and fp.is_open(edit_message.reply_markup)
+    )
+    if panel_open:
+        kb = fp.with_panel(fp.rows_of(kb), fp.main_rows(session.filters))
 
     try:
         if edit_message:

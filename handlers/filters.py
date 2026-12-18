@@ -1,8 +1,16 @@
-"""Dynamic database-backed paginated filter system & combination engine."""
+"""Filter handlers. The filter panel appears BELOW the results, in the same message.
+
+Open  : results stay as they are, filter rows are appended under them.
+Select: only the keyboard changes (cheap), option buttons get a checkmark.
+Apply : results are re-rendered with the filters, panel stays below.
+Reset : filters cleared, unfiltered results re-rendered, panel stays below.
+Close : panel removed, '🎛 Filters' button comes back.
+"""
 
 from typing import Any, Dict, List, Tuple
 from aiogram import Bot, F, Router
-from aiogram.types import CallbackQuery, InlineKeyboardButton
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import get_settings
@@ -12,44 +20,21 @@ from database.sources import SourceRepository
 from database.statistics import StatisticsRepository
 from database.users import UserRepository
 from handlers.search import execute_search_and_reply
-from keyboards.filters import filter_main_keyboard, filter_options_keyboard
+from keyboards import filter_panel as fp
 from services.force_join import ForceJoinService
 from services.search_engine import SearchEngine
-from utils.helpers import FILE_SIZE_LABELS, escape_html, file_size_bucket, format_file_size
+from utils.helpers import FILE_SIZE_LABELS, file_size_bucket, format_file_size
 from utils.pagination import paginate_sequence
 from utils.session import SessionManager
 
 router = Router(name="filters")
 
-CATEGORY_LABELS = {
-    "language": "🌐 Language",
-    "year": "📅 Year",
-    "quality": "📺 Quality",
-    "category": "🎞 Category",
-    "season": "📂 Season",
-    "episode": "🎬 Episode",
-    "file_size": "💾 File Size",
-    "file_format": "📁 Format",
-    "source_id": "📡 Source",
-}
+# Kept for other modules that may import them from here.
+CATEGORY_LABELS = fp.CATEGORY_LABELS
 
 
 def _format_active_filters(filters: Dict[str, Any]) -> str:
-    if not filters:
-        return "<i>None selected</i>"
-    parts = []
-    for k, v in filters.items():
-        if v is None or v == [] or v == "":
-            continue
-        lbl = CATEGORY_LABELS.get(k, k)
-        if k == "file_size":
-            val_txt = FILE_SIZE_LABELS.get(str(v), str(v))
-        elif isinstance(v, list):
-            val_txt = ", ".join(str(x) for x in v)
-        else:
-            val_txt = str(v)
-        parts.append(f"• <b>{lbl}:</b> {escape_html(val_txt)}")
-    return "\n".join(parts) if parts else "<i>None selected</i>"
+    return fp.format_active_filters(filters)
 
 
 async def _load_dynamic_options(
@@ -107,19 +92,153 @@ async def _load_dynamic_options(
     return []
 
 
+async def _edit_markup(message: Any, markup: InlineKeyboardMarkup) -> None:
+    try:
+        await message.edit_reply_markup(reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+async def _render_options(
+    callback: CallbackQuery,
+    category: str,
+    page: int,
+    media_repo: MediaRepository,
+    sources_repo: SourceRepository,
+    sessions: SessionManager,
+    alert_if_empty: bool = False,
+) -> bool:
+    session = await sessions.get(callback.from_user.id)
+    selected_season = session.filters.get("season") or session.selected_season
+    options = await _load_dynamic_options(
+        category=category,
+        media_repo=media_repo,
+        sources_repo=sources_repo,
+        show_id=session.selected_show_id,
+        selected_season=selected_season,
+    )
+    if not options:
+        if alert_if_empty:
+            await callback.answer("No options available in the database for this filter.", show_alert=True)
+        return False
+
+    page_size = min(get_settings().default_page_size, 8)
+    panel_rows, _, _ = fp.options_rows(
+        category=category,
+        options=options,
+        selected_value=session.filters.get(category),
+        page=page,
+        page_size=page_size,
+    )
+    markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), panel_rows)
+    await _edit_markup(callback.message, markup)
+    return True
+
+
+async def _render_filtered_docs(
+    callback: CallbackQuery,
+    session: Any,
+    media_repo: MediaRepository,
+    page: int = 1,
+) -> None:
+    docs = await media_repo.find_media(
+        show_id=session.selected_show_id,
+        filters=session.filters,
+        limit=200,
+    )
+    active = fp.active_filters_lines(session.filters)
+    builder = InlineKeyboardBuilder()
+
+    if not docs:
+        text = "❌ <b>No matching files found.</b>\n\nTry changing or resetting your filters."
+        if active:
+            text += f"\n\n<b>Active Filters:</b>\n{active}"
+    else:
+        paged = paginate_sequence(docs, page=page, page_size=10)
+        for d in paged.items:
+            parts = [d.get("title", "Media")]
+            if d.get("season_number") is not None:
+                parts.append(f"S{d['season_number']:02d}")
+            if d.get("episode_number") is not None:
+                parts.append(f"E{d['episode_number']:02d}")
+            if d.get("quality") and d["quality"] != "Unknown":
+                parts.append(d["quality"])
+            if d.get("language") and d["language"] != "Unknown":
+                parts.append(d["language"])
+            parts.append(format_file_size(d.get("file_size")))
+            builder.row(
+                InlineKeyboardButton(
+                    text="📥 " + " • ".join(parts)[:60],
+                    callback_data=f"media:view:{d['media_id']}",
+                )
+            )
+        nav: List[InlineKeyboardButton] = []
+        if paged.has_prev:
+            nav.append(InlineKeyboardButton(text="⬅️ Previous", callback_data=f"fltp:page:{paged.page - 1}"))
+        if paged.has_next:
+            nav.append(InlineKeyboardButton(text="➡️ Next", callback_data=f"fltp:page:{paged.page + 1}"))
+        if nav:
+            builder.row(*nav)
+        text = (
+            f"🔎 <b>Filtered Results</b>\n\n"
+            f"Found <b>{len(docs)}</b> matching file(s). (Page {paged.page}/{paged.total_pages})"
+        )
+        if active:
+            text += f"\n\n<b>Active Filters:</b>\n{active}"
+
+    builder.row(InlineKeyboardButton(text="🏠 Home", callback_data="nav:home"))
+    kb = fp.with_panel(builder.as_markup().inline_keyboard, fp.main_rows(session.filters))
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+async def _apply_and_render(
+    callback: CallbackQuery,
+    bot: Bot,
+    media_repo: MediaRepository,
+    search_engine: SearchEngine,
+    sessions: SessionManager,
+    force_join: ForceJoinService,
+    users_repo: UserRepository,
+    stats_repo: StatisticsRepository,
+    shows_repo: ShowRepository,
+) -> None:
+    session = await sessions.get(callback.from_user.id)
+    if session.original_query and not session.selected_show_id:
+        await execute_search_and_reply(
+            bot=bot,
+            chat_id=callback.message.chat.id,
+            user_id=callback.from_user.id,
+            query=session.original_query,
+            search_engine=search_engine,
+            sessions=sessions,
+            force_join=force_join,
+            users_repo=users_repo,
+            stats_repo=stats_repo,
+            shows_repo=shows_repo,
+            edit_message=callback.message,
+            page=1,
+            with_filter_panel=True,
+        )
+        return
+    await _render_filtered_docs(callback, session, media_repo, page=1)
+
+
+# ------------------------------------------------------------------ callbacks
+@router.callback_query(F.data == "flt:noop")
+async def cb_filter_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
 @router.callback_query(F.data == "flt:menu")
 async def cb_filter_menu(callback: CallbackQuery, sessions: SessionManager) -> None:
     session = await sessions.get(callback.from_user.id)
-    text = (
-        "🎛 <b>ADVANCED FILTERS</b>\n\n"
-        "Combine multiple filters to narrow down exact files.\n\n"
-        f"<b>Active Filters:</b>\n{_format_active_filters(session.filters)}"
-    )
-    await callback.message.edit_text(
-        text,
-        reply_markup=filter_main_keyboard(session.filters),
-        parse_mode="HTML",
-    )
+    markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), fp.main_rows(session.filters))
+    await _edit_markup(callback.message, markup)
     await callback.answer()
 
 
@@ -139,33 +258,11 @@ async def cb_filter_category(
     session.filter_pages[category] = page
     await sessions.save(session)
 
-    selected_season = session.filters.get("season") or session.selected_season
-    options = await _load_dynamic_options(
-        category=category,
-        media_repo=media_repo,
-        sources_repo=sources_repo,
-        show_id=session.selected_show_id,
-        selected_season=selected_season,
+    ok = await _render_options(
+        callback, category, page, media_repo, sources_repo, sessions, alert_if_empty=True
     )
-    if not options:
-        await callback.answer("No options available in the database for this filter.", show_alert=True)
-        return
-
-    settings = get_settings()
-    kb, cur_page, total_pages = filter_options_keyboard(
-        category=category,
-        options=options,
-        selected_value=session.filters.get(category),
-        page=page,
-        page_size=settings.default_page_size,
-    )
-    cat_title = CATEGORY_LABELS.get(category, category)
-    text = (
-        f"🎛 <b>Filter: {cat_title}</b>\n\n"
-        f"Select an option (Page {cur_page}/{total_pages}):"
-    )
-    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await callback.answer()
+    if ok:
+        await callback.answer()
 
 
 @router.callback_query(F.data.startswith("flt:set:"))
@@ -193,43 +290,29 @@ async def cb_filter_set(
         if category == "season":
             session.selected_season = parsed_val
             session.filters.pop("episode", None)
-
     await sessions.save(session)
 
-    selected_season = session.filters.get("season") or session.selected_season
-    options = await _load_dynamic_options(
-        category=category,
-        media_repo=media_repo,
-        sources_repo=sources_repo,
-        show_id=session.selected_show_id,
-        selected_season=selected_season,
-    )
-    settings = get_settings()
-    kb, cur_page, total_pages = filter_options_keyboard(
-        category=category,
-        options=options,
-        selected_value=session.filters.get(category),
-        page=page,
-        page_size=settings.default_page_size,
-    )
-    cat_title = CATEGORY_LABELS.get(category, category)
-    await callback.message.edit_text(
-        f"🎛 <b>Filter: {cat_title}</b>\n\nSelect an option (Page {cur_page}/{total_pages}):",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
+    await _render_options(callback, category, page, media_repo, sources_repo, sessions)
     await callback.answer("Filter updated")
 
 
 @router.callback_query(F.data == "flt:reset")
-async def cb_filter_reset(callback: CallbackQuery, sessions: SessionManager) -> None:
+async def cb_filter_reset(
+    callback: CallbackQuery,
+    bot: Bot,
+    media_repo: MediaRepository,
+    search_engine: SearchEngine,
+    sessions: SessionManager,
+    force_join: ForceJoinService,
+    users_repo: UserRepository,
+    stats_repo: StatisticsRepository,
+    shows_repo: ShowRepository,
+) -> None:
     session = await sessions.get(callback.from_user.id)
     session.filters = {}
     await sessions.save(session)
-    await callback.message.edit_text(
-        "🎛 <b>ADVANCED FILTERS</b>\n\n🔄 Filters have been reset.\n\n<b>Active Filters:</b>\n<i>None selected</i>",
-        reply_markup=filter_main_keyboard(session.filters),
-        parse_mode="HTML",
+    await _apply_and_render(
+        callback, bot, media_repo, search_engine, sessions, force_join, users_repo, stats_repo, shows_repo
     )
     await callback.answer("Filters reset")
 
@@ -246,106 +329,27 @@ async def cb_filter_apply(
     stats_repo: StatisticsRepository,
     shows_repo: ShowRepository,
 ) -> None:
-    session = await sessions.get(callback.from_user.id)
-
-    # If a show is selected or query exists, apply combination against DB
-    if session.original_query and not session.selected_show_id:
-        await execute_search_and_reply(
-            bot=bot,
-            chat_id=callback.message.chat.id,
-            user_id=callback.from_user.id,
-            query=session.original_query,
-            search_engine=search_engine,
-            sessions=sessions,
-            force_join=force_join,
-            users_repo=users_repo,
-            stats_repo=stats_repo,
-            shows_repo=shows_repo,
-            edit_message=callback.message,
-            page=1,
-        )
-        await callback.answer()
-        return
-
-    docs = await media_repo.find_media(
-        show_id=session.selected_show_id,
-        filters=session.filters,
-        limit=200,
-    )
-    if not docs:
-        builder = InlineKeyboardBuilder()
-        builder.row(
-            InlineKeyboardButton(text="🔄 Reset Filters", callback_data="flt:reset"),
-            InlineKeyboardButton(text="🎛 Edit Filters", callback_data="flt:menu"),
-        )
-        await callback.message.edit_text(
-            "❌ <b>No matching files found.</b>\n\nTry changing your filters.",
-            reply_markup=builder.as_markup(),
-            parse_mode="HTML",
-        )
-        await callback.answer()
-        return
-
-    paged = paginate_sequence(docs, page=1, page_size=10)
-    builder = InlineKeyboardBuilder()
-    for d in paged.items:
-        parts = [d.get("title", "Media")]
-        if d.get("season_number") is not None:
-            parts.append(f"S{d['season_number']:02d}")
-        if d.get("episode_number") is not None:
-            parts.append(f"E{d['episode_number']:02d}")
-        if d.get("quality") and d["quality"] != "Unknown":
-            parts.append(d["quality"])
-        if d.get("language") and d["language"] != "Unknown":
-            parts.append(d["language"])
-        parts.append(format_file_size(d.get("file_size")))
-        builder.row(
-            InlineKeyboardButton(
-                text="📥 " + " • ".join(parts)[:60],
-                callback_data=f"media:view:{d['media_id']}",
-            )
-        )
-    builder.row(
-        InlineKeyboardButton(text="🎛 Filters", callback_data="flt:menu"),
-        InlineKeyboardButton(text="🔄 Reset Filters", callback_data="flt:reset"),
-    )
-    builder.row(InlineKeyboardButton(text="🏠 Home", callback_data="nav:home"))
-
-    await callback.message.edit_text(
-        f"🔎 <b>Filtered Results</b>\n\nFound <b>{len(docs)}</b> matching file(s):\n{_format_active_filters(session.filters)}",
-        reply_markup=builder.as_markup(),
-        parse_mode="HTML",
+    await _apply_and_render(
+        callback, bot, media_repo, search_engine, sessions, force_join, users_repo, stats_repo, shows_repo
     )
     await callback.answer()
 
 
-@router.callback_query(F.data == "flt:back_results")
-async def cb_filter_back_results(
+@router.callback_query(F.data.startswith("fltp:page:"))
+async def cb_filtered_page(
     callback: CallbackQuery,
-    bot: Bot,
-    search_engine: SearchEngine,
+    media_repo: MediaRepository,
     sessions: SessionManager,
-    force_join: ForceJoinService,
-    users_repo: UserRepository,
-    stats_repo: StatisticsRepository,
-    shows_repo: ShowRepository,
 ) -> None:
+    page = int(callback.data.split(":")[-1])
     session = await sessions.get(callback.from_user.id)
-    if session.original_query:
-        await execute_search_and_reply(
-            bot=bot,
-            chat_id=callback.message.chat.id,
-            user_id=callback.from_user.id,
-            query=session.original_query,
-            search_engine=search_engine,
-            sessions=sessions,
-            force_join=force_join,
-            users_repo=users_repo,
-            stats_repo=stats_repo,
-            shows_repo=shows_repo,
-            edit_message=callback.message,
-            page=session.result_page,
-        )
-    else:
-        await callback.message.edit_text("Use /start or type a media name to search.")
+    await _render_filtered_docs(callback, session, media_repo, page=page)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "flt:back_results")
+async def cb_filter_close(callback: CallbackQuery) -> None:
+    """Close the panel: results stay, '🎛 Filters' button returns."""
+    markup = fp.without_panel(fp.rows_of(callback.message.reply_markup))
+    await _edit_markup(callback.message, markup)
     await callback.answer()

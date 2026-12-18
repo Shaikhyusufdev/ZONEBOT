@@ -165,19 +165,19 @@ class DeliveryService:
             file_id = media.get("telegram_file_id")
             delivered = False
 
-            if file_id:
-                try:
-                    await self._send_by_file_id(bot, chat_id, file_id, caption)
-                    delivered = True
-                except Exception as exc:
-                    logger.warning(
-                        "file_id_send_failed_trying_copy",
-                        media_id=media_id,
-                        error=str(exc),
-                    )
-
-            if not delivered:
+            copy_exc = None
+            try:
                 delivered = await self._copy_from_sources(bot, chat_id, media, caption)
+            except Exception as exc:
+                copy_exc = exc
+                logger.warning("copy_failed_trying_file_id", media_id=media_id, error=str(exc))
+
+            if not delivered and file_id:
+                await self._send_by_file_id(bot, chat_id, file_id, caption)
+                delivered = True
+
+            if not delivered and copy_exc is not None:
+                raise copy_exc
 
             if not delivered:
                 return DeliveryResult(

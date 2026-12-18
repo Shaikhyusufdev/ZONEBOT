@@ -207,6 +207,7 @@ async def cb_filter_menu(callback: CallbackQuery, sessions: SessionManager) -> N
     draft = dict(session.filters or {})
     _remember(callback.from_user.id, draft)
     markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), fp.main_rows(draft))
+async def _answer_and_edit(callback: CallbackQuery, markup: InlineKeyboardMarkup) -> None:
     await callback.answer()
     await _edit_markup(callback.message, markup)
 
@@ -219,7 +220,7 @@ async def cb_filter_category(callback: CallbackQuery, sessions: SessionManager) 
     draft = await _get_draft(callback.from_user.id, sessions)
     panel_rows, _, _ = fp.options_rows(category, draft.get(category), page)
     markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), panel_rows)
-    await asyncio.gather(callback.answer(), _edit_markup(callback.message, markup))
+    await _answer_and_edit(callback, markup)
 
 
 @router.callback_query(F.data.startswith("flt:set:"))
@@ -238,7 +239,7 @@ async def cb_filter_set(callback: CallbackQuery, sessions: SessionManager) -> No
 
     panel_rows, _, _ = fp.options_rows(category, draft.get(category), page)
     markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), panel_rows)
-    await asyncio.gather(callback.answer(), _edit_markup(callback.message, markup))
+    await _answer_and_edit(callback, markup)
 
 
 @router.callback_query(F.data == "flt:reset")
@@ -299,4 +300,4 @@ async def cb_filter_close(callback: CallbackQuery) -> None:
     """Close the panel: results stay, '🎛 Filters' button returns."""
     _drafts.pop(callback.from_user.id, None)
     markup = fp.without_panel(fp.rows_of(callback.message.reply_markup))
-    await asyncio.gather(callback.answer(), _edit_markup(callback.message, markup))
+    await _answer_and_edit(callback, markup)

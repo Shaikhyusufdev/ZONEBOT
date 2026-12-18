@@ -106,11 +106,16 @@ async def execute_search_and_reply(
     settings = get_settings()
     loading_msg = None
     if not edit_message and settings.enable_loading_message:
-        try:
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-            loading_msg = await bot.send_message(chat_id=chat_id, text="🔎 <i>Searching media library...</i>", parse_mode="HTML")
-        except Exception:
-            loading_msg = None
+        if settings.loading_sticker_id:
+            try:
+                loading_msg = await bot.send_sticker(chat_id=chat_id, sticker=settings.loading_sticker_id)
+            except Exception:
+                loading_msg = None
+        if loading_msg is None:
+            try:
+                loading_msg = await bot.send_message(chat_id=chat_id, text="🔎 <i>Searching media library...</i>", parse_mode="HTML")
+            except Exception:
+                loading_msg = None
 
     session = await sessions.get(user_id)
     session.original_query = query

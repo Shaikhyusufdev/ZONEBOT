@@ -122,6 +122,7 @@ class DatabaseManager:
         await self.db.media.create_index([("category", ASCENDING)])
         await self.db.media.create_index([("file_format", ASCENDING)])
         await self.db.media.create_index([("telegram_file_id", ASCENDING)])
+        await self.db.media.create_index([("telegram_file_unique_id", ASCENDING)])
         await self.db.media.create_index([("source_ids", ASCENDING)])
         await self.db.media.create_index([("availability_status", ASCENDING)])
         await self.db.media.create_index(

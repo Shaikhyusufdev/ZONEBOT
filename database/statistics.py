@@ -200,3 +200,15 @@ class StatisticsRepository:
 
     async def update_indexing_job(self, job_id: str, fields: Dict[str, Any]) -> None:
         await self.db.indexing_jobs.update_one({"job_id": job_id}, {"$set": fields})
+
+    async def get_resumable_bulk_job(self, source_id: int) -> Optional[Dict[str, Any]]:
+        job = await self.db.indexing_jobs.find_one(
+            {"source_id": source_id, "job_type": "bulk"}, sort=[("started_at", -1)]
+        )
+        if job and job.get("status") in ("running", "interrupted") and job.get("oldest_message_id", 0) > 0:
+            return job
+        return None
+
+    async def mark_stale_running_jobs(self) -> int:
+        res = await self.db.indexing_jobs.update_many({"status": "running"}, {"$set": {"status": "interrupted"}})
+        return res.modified_count

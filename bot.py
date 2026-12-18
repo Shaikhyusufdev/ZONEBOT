@@ -187,6 +187,14 @@ async def main() -> None:
         search.router,
     )
 
+    await bulk_index.auto_resume_all(
+        bot=bot,
+        indexing_service=indexing_service,
+        pyro_client=pyro_client,
+        sources_repo=sources_repo,
+        stats_repo=stats_repo,
+    )
+
     logger.info("zonenoxbot_starting", username=settings.bot_username)
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())

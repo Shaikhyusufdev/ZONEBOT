@@ -90,10 +90,10 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
         )
 
     # 4. Quality
-    qm = re.search(r"\b(480p|720p|1080p|1440p|2160p|4k)\b", full_text, flags=re.IGNORECASE)
+        qm = re.search(r"\b(480p|720p|1080p|1440p|2160p|4320p|4k|2k|8k|uhd)\b", full_text, flags=re.IGNORECASE)
     if qm:
         quality = QUALITY_ALIASES.get(qm.group(1).lower(), qm.group(1))
-        working = re.sub(r"\b(?:480p|720p|1080p|1440p|2160p|4k)\b", " ", working, flags=re.IGNORECASE)
+        working = re.sub(r"\b(?:480p|720p|1080p|1440p|2160p|4320p|4k|2k|8k|uhd)\b", " ", working, flags=re.IGNORECASE)
 
     # 5. Release type
     for rtype in RELEASE_TYPES:

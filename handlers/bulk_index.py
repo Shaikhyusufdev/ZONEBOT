@@ -101,6 +101,21 @@ def launch(
     return True
 
 
+async def cancel_all_bulk() -> None:
+    """Call on shutdown BEFORE closing MongoDB / Pyrogram.
+
+    Without this, a running bulk task keeps using the DB after it is closed
+    and every item fails with 'Cannot use MongoClient after close'.
+    The checkpoint is saved after every batch, so auto_resume_all() continues
+    from there after the restart."""
+    tasks = list(_tasks)
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _running.clear()
+
+
 async def auto_resume_all(
     bot: Bot,
     indexing_service: IndexingService,

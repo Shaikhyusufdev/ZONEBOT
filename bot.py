@@ -199,6 +199,9 @@ async def main() -> None:
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        # Stop bulk-index tasks FIRST, otherwise they keep using MongoDB after
+        # it is closed ("Cannot use MongoClient after close").
+        await bulk_index.cancel_all_bulk()
         await bot.session.close()
         if pyro_client is not None:
             try:

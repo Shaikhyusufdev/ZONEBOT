@@ -234,9 +234,7 @@ async def execute_search_and_reply(
     summary = fp.active_filters_lines(session.filters)
     if summary:
         text += f"\n\n🎛 <b>Active Filters:</b>\n{summary}"
-    panel_open = with_filter_panel or (
-        edit_message is not None and fp.is_open(edit_message.reply_markup)
-    )
+    panel_open = True
     if panel_open:
         kb = fp.with_panel(fp.rows_of(kb), fp.main_rows(session.filters))
 

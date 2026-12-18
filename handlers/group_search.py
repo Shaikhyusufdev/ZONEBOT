@@ -1,6 +1,18 @@
-"""Group mention search and inline mode handler."""
+"""Group name/mention search and inline mode handler.
+
+In groups the bot reacts when a message STARTS with one of its names
+(noxbot, zonebot, zonenox, bot, zone, nox, or its @username) followed by the
+search text, e.g. "nox pushpa 2" or "@Zonenoxbot kgf".
+
+- "@username query"  -> always replies (even "no result").
+- plain-name trigger -> stays silent if nothing is found, so normal group
+  chatter such as "bot kya hai" does not get a "No matching files" reply.
+"""
 
 import re
+import time
+from typing import Dict, Optional
+
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.types import (
@@ -22,6 +34,30 @@ from utils.session import SessionManager
 
 router = Router(name="group_search")
 
+# Edit this list to add/remove trigger names (lowercase).
+_EXTRA_NAMES = ("zonenoxbot", "noxbot", "zonebot", "zonenox", "bot", "zone", "nox")
+_MIN_QUERY_LEN = 2
+_MAX_QUERY_LEN = 100  # longer messages are chat, not a title search
+_GROUP_REG_TTL = 3600.0  # upsert the group at most once per hour
+
+_group_seen: Dict[int, float] = {}
+_pattern: Optional["re.Pattern[str]"] = None
+
+
+def _build_pattern(bot_username: str) -> "re.Pattern[str]":
+    names = set(_EXTRA_NAMES)
+    if bot_username:
+        names.add(bot_username)
+    alts = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    return re.compile(rf"^@?(?:{alts})[\s,:;!\-–—]+(.+)$", re.IGNORECASE | re.DOTALL)
+
+
+def _get_pattern() -> "re.Pattern[str]":
+    global _pattern
+    if _pattern is None:
+        _pattern = _build_pattern(get_settings().bot_username.lstrip("@").lower())
+    return _pattern
+
 
 @router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}), F.text)
 async def handle_group_mention_search(
@@ -34,21 +70,35 @@ async def handle_group_mention_search(
     stats_repo: StatisticsRepository,
     shows_repo: ShowRepository,
 ) -> None:
-    settings = get_settings()
-    bot_username = settings.bot_username.lstrip("@").lower()
+    if message.from_user is None or message.from_user.is_bot:
+        return
+
+    # Register group (throttled: one DB write per group per hour, not per message)
+    now = time.monotonic()
+    if _group_seen.get(message.chat.id, 0.0) <= now:
+        _group_seen[message.chat.id] = now + _GROUP_REG_TTL
+        try:
+            await stats_repo.upsert_group(message.chat.id, message.chat.title or str(message.chat.id))
+        except Exception:
+            pass
+
     text = (message.text or "").strip()
-
-    # Register group
-    await stats_repo.upsert_group(message.chat.id, message.chat.title or str(message.chat.id))
-
-    pattern = rf"^@{re.escape(bot_username)}\s+(.+)$"
-    match = re.match(pattern, text, flags=re.IGNORECASE)
+    match = _get_pattern().match(text)
     if not match:
         return
 
-    query = match.group(1).strip()
-    if not query:
+    query = " ".join(match.group(1).split())
+    if len(query) < _MIN_QUERY_LEN or len(query) > _MAX_QUERY_LEN:
         return
+
+    quiet = not text.startswith("@")
+
+    # Fresh search: reset filters left over from an earlier search
+    session = await sessions.get(message.from_user.id)
+    session.filters = {}
+    session.selected_season = None
+    session.selected_episode = None
+    await sessions.save(session)
 
     await execute_search_and_reply(
         bot=bot,
@@ -63,6 +113,7 @@ async def handle_group_mention_search(
         shows_repo=shows_repo,
         reply_to_message=message,
         page=1,
+        quiet=quiet,
     )
 
 

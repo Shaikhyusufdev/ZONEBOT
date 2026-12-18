@@ -1,9 +1,11 @@
 """Intelligent natural-language search handler with loading feedback and pagination."""
 
+import asyncio
+import time
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 from aiogram import Bot, F, Router
-from aiogram.enums import ChatAction, ChatType
+from aiogram.enums import ChatType
 from aiogram.types import CallbackQuery, Message
 
 from config import get_settings
@@ -14,10 +16,89 @@ from keyboards.user import back_home_keyboard, force_join_keyboard, search_resul
 from services.force_join import ForceJoinService
 from services.search_engine import SearchEngine, SearchResponse
 from utils.helpers import escape_html, format_file_size
+from utils.logger import get_logger
 from utils.pagination import paginate_sequence
 from utils.session import SearchSession, SessionManager
 
 router = Router(name="search")
+logger = get_logger("search")
+
+# Users who already passed force-join are not re-checked (Telegram API call)
+# on every search for this many seconds.
+_FJ_TTL = 300.0
+_fj_ok_until: Dict[int, float] = {}
+
+_bg_tasks: Set[asyncio.Task] = set()
+
+
+def _bg(coro: Any) -> None:
+    """Run a coroutine in the background; never let it raise into the handler."""
+
+    async def _safe() -> None:
+        try:
+            await coro
+        except Exception as exc:
+            logger.warning("search_background_task_failed", error=str(exc))
+
+    task = asyncio.create_task(_safe())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+def _mark_fj_ok(user_id: int) -> None:
+    now = time.monotonic()
+    if len(_fj_ok_until) > 20000:
+        for uid in [u for u, t in _fj_ok_until.items() if t <= now]:
+            _fj_ok_until.pop(uid, None)
+    _fj_ok_until[user_id] = now + _FJ_TTL
+
+
+async def _send_loading(bot: Bot, chat_id: int, sticker_id: str) -> Optional[Message]:
+    if sticker_id:
+        try:
+            return await bot.send_sticker(chat_id=chat_id, sticker=sticker_id)
+        except Exception as exc:
+            logger.warning("loading_sticker_failed", error=str(exc))
+    try:
+        return await bot.send_message(
+            chat_id=chat_id, text="🔎 <i>Searching media library...</i>", parse_mode="HTML"
+        )
+    except Exception:
+        return None
+
+
+async def _delete_loading(task: "asyncio.Task[Optional[Message]]") -> None:
+    try:
+        msg = await task
+        if msg:
+            await msg.delete()
+    except Exception:
+        pass
+
+
+async def _bookkeeping(
+    users_repo: UserRepository,
+    stats_repo: StatisticsRepository,
+    shows_repo: ShowRepository,
+    user_id: int,
+    query: str,
+    resp: SearchResponse,
+) -> None:
+    jobs = [
+        users_repo.increment_searches(user_id),
+        stats_repo.log_search(
+            user_id=user_id,
+            raw_query=query,
+            normalized_query=resp.parsed.normalized_title,
+            show_id=resp.matched_show["show_id"] if resp.matched_show else None,
+            season_number=resp.effective_season,
+            episode_number=resp.effective_episode,
+            results_count=resp.total_count,
+        ),
+    ]
+    if resp.matched_show:
+        jobs.append(shows_repo.increment_search_count(resp.matched_show["show_id"]))
+    await asyncio.gather(*jobs, return_exceptions=True)
 
 
 def format_search_response(resp: SearchResponse, page: int, page_size: int) -> tuple[str, List[Dict[str, Any]], int, int, bool, bool]:
@@ -92,72 +173,68 @@ async def execute_search_and_reply(
     reply_to_message: Optional[Message] = None,
     edit_message: Optional[Message] = None,
     page: int = 1,
+    quiet: bool = False,
 ) -> None:
-    fj = await force_join.check_user_membership(bot, user_id)
-    if not fj.passed:
-        text = "🔒 <b>Access Locked</b>\n\nPlease join the required channel(s) below and click <b>Verify Membership</b>."
-        kb = force_join_keyboard(fj.missing_channels, retry_callback="fj:verify")
-        if edit_message:
-            await edit_message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        elif reply_to_message:
-            await reply_to_message.answer(text, reply_markup=kb, parse_mode="HTML")
-        return
+    """quiet=True: no loading message, and no reply at all when nothing is found
+    (used for plain-name triggers in groups)."""
+    if _fj_ok_until.get(user_id, 0.0) <= time.monotonic():
+        fj = await force_join.check_user_membership(bot, user_id)
+        if not fj.passed:
+            text = "🔒 <b>Access Locked</b>\n\nPlease join the required channel(s) below and click <b>Verify Membership</b>."
+            kb = force_join_keyboard(fj.missing_channels, retry_callback="fj:verify")
+            if edit_message:
+                await edit_message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+            elif reply_to_message:
+                await reply_to_message.answer(text, reply_markup=kb, parse_mode="HTML")
+            return
+        _mark_fj_ok(user_id)
 
     settings = get_settings()
-    loading_msg = None
-    if not edit_message and settings.enable_loading_message:
-        if settings.loading_sticker_id:
-            try:
-                loading_msg = await bot.send_sticker(chat_id=chat_id, sticker=settings.loading_sticker_id)
-            except Exception:
-                loading_msg = None
-        if loading_msg is None:
-            try:
-                loading_msg = await bot.send_message(chat_id=chat_id, text="🔎 <i>Searching media library...</i>", parse_mode="HTML")
-            except Exception:
-                loading_msg = None
 
-    session = await sessions.get(user_id)
-    session.original_query = query
-    session.result_page = page
-    session.push_menu("search_results")
+    # Loading sticker/text is sent while the search runs, not before it.
+    loading_task: Optional["asyncio.Task[Optional[Message]]"] = None
+    if not edit_message and not quiet and settings.enable_loading_message:
+        loading_task = asyncio.create_task(_send_loading(bot, chat_id, settings.loading_sticker_id))
 
-    resp = await search_engine.search(query, filters=session.filters)
+    try:
+        session = await sessions.get(user_id)
+        session.original_query = query
+        session.result_page = page
+        session.push_menu("search_results")
+
+        resp = await search_engine.search(query, filters=session.filters)
+    except Exception:
+        if loading_task:
+            _bg(_delete_loading(loading_task))
+        raise
+
+    if quiet and (resp.mode == "empty" or resp.total_count == 0):
+        return
+
     session.parsed_title = resp.parsed.title
     if resp.matched_show:
         session.selected_show_id = resp.matched_show.get("show_id")
         session.selected_show_title = resp.matched_show.get("canonical_title")
-        await shows_repo.increment_search_count(resp.matched_show["show_id"])
     await sessions.save(session)
-
-    await users_repo.increment_searches(user_id)
-    await stats_repo.log_search(
-        user_id=user_id,
-        raw_query=query,
-        normalized_query=resp.parsed.normalized_title,
-        show_id=resp.matched_show["show_id"] if resp.matched_show else None,
-        season_number=resp.effective_season,
-        episode_number=resp.effective_episode,
-        results_count=resp.total_count,
-    )
 
     text, page_items, cur_page, total_pages, has_prev, has_next = format_search_response(
         resp, page=page, page_size=settings.search_results_page_size
     )
     kb = search_results_keyboard(page_items, cur_page, total_pages, has_prev, has_next)
 
-    if loading_msg:
-        try:
-            await loading_msg.delete()
-        except Exception:
-            pass
+    try:
+        if edit_message:
+            await edit_message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        elif reply_to_message:
+            await reply_to_message.answer(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
+    finally:
+        if loading_task:
+            _bg(_delete_loading(loading_task))
 
-    if edit_message:
-        await edit_message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    elif reply_to_message:
-        await reply_to_message.answer(text, reply_markup=kb, parse_mode="HTML")
-    else:
-        await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
+    # Counters/logs after the user already has the answer.
+    _bg(_bookkeeping(users_repo, stats_repo, shows_repo, user_id, query, resp))
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"))
@@ -251,6 +328,7 @@ async def cb_verify_force_join(
     if not fj.passed:
         await callback.answer("❌ You haven't joined all required channels yet.", show_alert=True)
         return
+    _mark_fj_ok(callback.from_user.id)
     await callback.answer("✅ Membership verified!")
     session = await sessions.get(callback.from_user.id)
     if session.original_query:

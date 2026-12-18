@@ -207,7 +207,8 @@ async def cb_filter_menu(callback: CallbackQuery, sessions: SessionManager) -> N
     draft = dict(session.filters or {})
     _remember(callback.from_user.id, draft)
     markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), fp.main_rows(draft))
-    await asyncio.gather(callback.answer(), _edit_markup(callback.message, markup))
+    await callback.answer()
+    await _edit_markup(callback.message, markup)
 
 
 @router.callback_query(F.data.startswith("flt:cat:"))

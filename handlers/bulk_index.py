@@ -2,16 +2,22 @@
 
 Registered BEFORE handlers.super_admin in bot.py so that the "sa:bulk_index"
 callback is handled here instead of by the info-only handler.
+
+Crash-safe: every finished batch is checkpointed in `indexing_jobs`
+(`oldest_message_id`). After a restart, `auto_resume_all()` continues each
+unfinished source from that checkpoint.
 """
 
 import asyncio
-from typing import Any, Optional, Set
+import os
+from typing import Any, List, Optional, Set
 
 from aiogram import F, Bot, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from database.sources import SourceRepository
+from database.statistics import StatisticsRepository
 from services.indexing import IndexingService
 from services.permissions import PermissionService
 from utils.logger import get_logger
@@ -23,36 +29,104 @@ _running: Set[int] = set()
 _tasks: Set[asyncio.Task] = set()
 
 
+def _admin_ids() -> List[int]:
+    raw = os.environ.get("SUPER_ADMIN_IDS", "")
+    for ch in "[]\"' ":
+        raw = raw.replace(ch, "")
+    ids: List[int] = []
+    for part in raw.replace(";", ",").split(","):
+        if part.lstrip("-").isdigit():
+            ids.append(int(part))
+    return ids
+
+
 async def _run_bulk(
     bot: Bot,
-    chat_id: int,
+    notify_ids: List[int],
     indexing_service: IndexingService,
     pyro_client: Any,
     source_id: int,
     title: str,
+    offset_id: int,
 ) -> None:
+    text = ""
     try:
-        result = await indexing_service.bulk_index_with_pyrogram(pyro_client, source_id)
+        result = await indexing_service.bulk_index_with_pyrogram(
+            pyro_client, source_id, offset_id=offset_id
+        )
         text = (
-            f"📚 <b>Bulk indexing finished</b>\n"
+            "📚 <b>Bulk indexing finished</b>\n"
             f"Source: <b>{title}</b>\n"
             f"Processed: <b>{result['processed']}</b>\n"
             f"Indexed (new): <b>{result['indexed']}</b>\n"
             f"Duplicates: <b>{result['duplicates']}</b>\n"
-            f"Errors: <b>{result['errors']}</b>\n\n"
-            "If Processed is 0, the indexing account is probably not a member "
-            "of this source, or the run was interrupted (check logs)."
+            f"Errors: <b>{result['errors']}</b>\n"
+            f"Last checkpoint: message <code>{result['resume_offset_id']}</code>\n\n"
+            "If the run was interrupted, it resumes from the checkpoint automatically "
+            "after restart (or tap Resume in the Bulk menu)."
         )
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:  # defensive: service already catches most errors
         logger.error("bulk_run_failed", source_id=source_id, error=str(exc))
         text = f"❌ Bulk indexing failed for <b>{title}</b>: <code>{exc}</code>"
     finally:
         _running.discard(source_id)
 
+    for chat_id in notify_ids:
+        try:
+            await bot.send_message(chat_id, text)
+        except Exception as exc:
+            logger.warning("bulk_notify_failed", chat_id=chat_id, error=str(exc))
+
+
+def launch(
+    bot: Bot,
+    notify_ids: List[int],
+    indexing_service: IndexingService,
+    pyro_client: Any,
+    source_id: int,
+    title: str,
+    offset_id: int = 0,
+) -> bool:
+    """Start a background bulk run. Returns False if one is already running."""
+    if source_id in _running:
+        return False
+    _running.add(source_id)
+    task = asyncio.create_task(
+        _run_bulk(bot, notify_ids, indexing_service, pyro_client, source_id, title, offset_id)
+    )
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return True
+
+
+async def auto_resume_all(
+    bot: Bot,
+    indexing_service: IndexingService,
+    pyro_client: Any,
+    sources_repo: SourceRepository,
+    stats_repo: StatisticsRepository,
+) -> int:
+    """Call once at startup: continue every unfinished bulk job from its checkpoint."""
+    if pyro_client is None:
+        return 0
+    started = 0
     try:
-        await bot.send_message(chat_id, text)
+        await stats_repo.mark_stale_running_jobs()
+        for src in await sources_repo.list_sources(enabled_only=True):
+            sid = src["source_id"]
+            job = await stats_repo.get_resumable_bulk_job(sid)
+            if not job:
+                continue
+            offset = int(job.get("oldest_message_id") or 0)
+            title = str(src.get("title") or sid)
+            if launch(bot, _admin_ids(), indexing_service, pyro_client, sid, title, offset):
+                started += 1
+                logger.info("bulk_auto_resume", source_id=sid, offset_id=offset)
     except Exception as exc:
-        logger.warning("bulk_notify_failed", error=str(exc))
+        logger.error("bulk_auto_resume_failed", error=str(exc))
+    return started
 
 
 @router.callback_query(F.data == "sa:bulk_index")
@@ -60,6 +134,7 @@ async def cb_bulk_menu(
     callback: CallbackQuery,
     permissions: PermissionService,
     sources_repo: SourceRepository,
+    stats_repo: StatisticsRepository,
     pyro_client: Optional[Any] = None,
 ) -> None:
     if not permissions.is_super_admin(callback.from_user.id):
@@ -82,18 +157,20 @@ async def cb_bulk_menu(
             "📚 <b>BULK &amp; AUTOMATIC INDEXING</b>\n\n"
             f"Active Sources: <b>{len(sources)}</b>\n"
             "• Live channel posts are indexed automatically as they arrive.\n"
-            "• Tap a source below to index its full history (runs in background).\n"
+            "• Tap a source to index its full history (background, resumable).\n"
+            "• ▶️ = an unfinished run exists and will continue from its checkpoint.\n"
             "• The indexing account must be a member of that source."
         )
         for src in sources:
             sid = src["source_id"]
             title = str(src.get("title") or sid)
-            mark = " ⏳" if sid in _running else ""
+            if sid in _running:
+                label = f"⏳ {title}"
+            else:
+                job = await stats_repo.get_resumable_bulk_job(sid)
+                label = f"▶️ Resume: {title}" if job else f"📥 {title}"
             builder.row(
-                InlineKeyboardButton(
-                    text=f"📥 {title}{mark}"[:60],
-                    callback_data=f"sa:bulk_run:{sid}",
-                )
+                InlineKeyboardButton(text=label[:60], callback_data=f"sa:bulk_run:{sid}")
             )
 
     builder.row(InlineKeyboardButton(text="🔙 Back", callback_data="sa:sources"))
@@ -106,6 +183,7 @@ async def cb_bulk_run(
     callback: CallbackQuery,
     permissions: PermissionService,
     sources_repo: SourceRepository,
+    stats_repo: StatisticsRepository,
     indexing_service: IndexingService,
     pyro_client: Optional[Any] = None,
 ) -> None:
@@ -127,11 +205,17 @@ async def cb_bulk_run(
             title = str(src.get("title") or source_id)
             break
 
-    _running.add(source_id)
-    task = asyncio.create_task(
-        _run_bulk(callback.bot, callback.from_user.id, indexing_service, pyro_client, source_id, title)
-    )
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+    job = await stats_repo.get_resumable_bulk_job(source_id)
+    offset = int(job.get("oldest_message_id") or 0) if job else 0
 
-    await callback.answer("Bulk indexing started in background.", show_alert=True)
+    launch(
+        callback.bot,
+        [callback.from_user.id],
+        indexing_service,
+        pyro_client,
+        source_id,
+        title,
+        offset,
+    )
+    msg = "Resuming from checkpoint in background." if offset else "Bulk indexing started in background."
+    await callback.answer(msg, show_alert=True)

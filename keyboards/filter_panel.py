@@ -1,15 +1,17 @@
 """Filter panel that is attached BELOW the current results keyboard.
 
-Everything here works on the message's existing inline keyboard, so the results
+Only 5 filters: Language, Quality, Year, Season, Episode.
+Their options are FIXED lists (no database query), so every tap is instant.
+Everything works on the message's existing inline keyboard, so the results
 text and result buttons stay untouched while the filter rows are added/removed.
 """
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from utils.helpers import FILE_SIZE_LABELS, escape_html
-from utils.pagination import paginate_sequence
 
 Row = List[InlineKeyboardButton]
 
@@ -24,6 +26,49 @@ CATEGORY_LABELS = {
     "file_format": "📁 Format",
     "source_id": "📡 Source",
 }
+
+# ---------------------------------------------------------------------------
+# FIXED OPTION LISTS  ->  (value stored in the database, label on the button)
+# Edit these lists to add/remove options.
+# ---------------------------------------------------------------------------
+LANGUAGE_OPTIONS: List[Tuple[str, str]] = [
+    ("Hindi", "Hindi"),
+    ("English", "English"),
+    ("Multi Audio", "Multi Language"),  # stored value must match the database
+    ("Dual Audio", "Dual Language"),    # stored value must match the database
+    ("Tamil", "Tamil"),
+    ("Malayalam", "Malayalam"),
+    ("Telugu", "Telugu"),
+    ("Kannada", "Kannada"),
+    ("Bengali", "Bengali"),
+    ("Korean", "Korean"),
+    ("Japanese", "Japanese"),
+]
+QUALITY_OPTIONS: List[Tuple[str, str]] = [
+    (q, q) for q in ("480p", "720p", "1080p", "1440p", "2160p")
+]
+YEAR_OPTIONS: List[Tuple[str, str]] = [(str(y), str(y)) for y in range(2027, 1999, -1)]  # newest first
+SEASON_OPTIONS: List[Tuple[str, str]] = [(str(n), str(n)) for n in range(1, 31)]
+EPISODE_OPTIONS: List[Tuple[str, str]] = [(str(n), str(n)) for n in range(1, 1000)]
+
+_STATIC: Dict[str, List[Tuple[str, str]]] = {
+    "language": LANGUAGE_OPTIONS,
+    "quality": QUALITY_OPTIONS,
+    "year": YEAR_OPTIONS,
+    "season": SEASON_OPTIONS,
+    "episode": EPISODE_OPTIONS,
+}
+
+# category -> (buttons per page, buttons per row)
+LAYOUT: Dict[str, Tuple[int, int]] = {
+    "language": (12, 3),
+    "quality": (6, 3),
+    "year": (16, 4),
+    "season": (20, 5),
+    "episode": (30, 6),
+}
+
+ACTIVE_CATEGORIES = tuple(_STATIC)
 
 # Callback prefixes that belong to the panel (everything else is "base" keyboard).
 PANEL_PREFIXES = (
@@ -127,21 +172,13 @@ def main_rows(active_filters: Optional[Dict[str, Any]]) -> List[Row]:
     return [
         [
             B(text=_mark(a, "🌐 Language", "language"), callback_data="flt:cat:language:1"),
-            B(text=_mark(a, "📅 Year", "year"), callback_data="flt:cat:year:1"),
-        ],
-        [
             B(text=_mark(a, "📺 Quality", "quality"), callback_data="flt:cat:quality:1"),
-            B(text=_mark(a, "🎞 Category", "category"), callback_data="flt:cat:category:1"),
+            B(text=_mark(a, "📅 Year", "year"), callback_data="flt:cat:year:1"),
         ],
         [
             B(text=_mark(a, "📂 Season", "season"), callback_data="flt:cat:season:1"),
             B(text=_mark(a, "🎬 Episode", "episode"), callback_data="flt:cat:episode:1"),
         ],
-        [
-            B(text=_mark(a, "💾 File Size", "file_size"), callback_data="flt:cat:file_size:1"),
-            B(text=_mark(a, "📁 Format", "file_format"), callback_data="flt:cat:file_format:1"),
-        ],
-        [B(text=_mark(a, "📡 Source", "source_id"), callback_data="flt:cat:source_id:1")],
         [
             B(text="✅ Apply", callback_data="flt:apply"),
             B(text="🔄 Reset", callback_data="flt:reset"),
@@ -152,39 +189,41 @@ def main_rows(active_filters: Optional[Dict[str, Any]]) -> List[Row]:
 
 def options_rows(
     category: str,
-    options: List[Tuple[str, str]],  # (value_str, display_label)
     selected_value: Any,
     page: int = 1,
-    page_size: int = 8,
 ) -> Tuple[List[Row], int, int]:
-    paged = paginate_sequence(options, page=page, page_size=page_size)
-    B = InlineKeyboardButton
-    rows: List[Row] = []
+    """Option buttons of one category (fixed list, small buttons, paged)."""
+    options = _STATIC.get(category, [])
+    page_size, per_row = LAYOUT.get(category, (12, 3))
+    total = max(1, math.ceil(len(options) / page_size))
+    page = min(max(1, page), total)
+    chunk = options[(page - 1) * page_size : page * page_size]
 
+    B = InlineKeyboardButton
     title = CATEGORY_LABELS.get(category, category)
-    rows.append([B(text=f"{title} • {paged.page}/{paged.total_pages}", callback_data="flt:noop")])
+    header = title if total == 1 else f"{title} • {page}/{total}"
+    rows: List[Row] = [[B(text=header, callback_data="flt:noop")]]
 
     buttons: Row = []
-    for val_str, label in paged.items:
-        if isinstance(selected_value, list):
-            is_sel = val_str in [str(x) for x in selected_value]
-        elif selected_value is not None:
-            is_sel = str(selected_value) == val_str
-        else:
-            is_sel = False
+    for val_str, label in chunk:
+        is_sel = selected_value is not None and str(selected_value) == val_str
         prefix = "✅ " if is_sel else ""
         buttons.append(
-            B(text=f"{prefix}{label}", callback_data=f"flt:set:{category}:{val_str}:{paged.page}")
+            B(text=f"{prefix}{label}", callback_data=f"flt:set:{category}:{val_str}:{page}")
         )
-    for i in range(0, len(buttons), 2):
-        rows.append(buttons[i : i + 2])
+    for i in range(0, len(buttons), per_row):
+        rows.append(buttons[i : i + per_row])
 
-    nav: Row = []
-    if paged.has_prev:
-        nav.append(B(text="⬅️ Previous", callback_data=f"flt:cat:{category}:{paged.page - 1}"))
-    if paged.has_next:
-        nav.append(B(text="➡️ Next", callback_data=f"flt:cat:{category}:{paged.page + 1}"))
-    if nav:
+    if total > 1:
+        nav: Row = []
+        if total > 5 and page > 1:
+            nav.append(B(text="⏪ -5", callback_data=f"flt:cat:{category}:{max(1, page - 5)}"))
+        if page > 1:
+            nav.append(B(text="⬅️ Prev", callback_data=f"flt:cat:{category}:{page - 1}"))
+        if page < total:
+            nav.append(B(text="Next ➡️", callback_data=f"flt:cat:{category}:{page + 1}"))
+        if total > 5 and page < total:
+            nav.append(B(text="+5 ⏩", callback_data=f"flt:cat:{category}:{min(total, page + 5)}"))
         rows.append(nav)
 
     rows.append(
@@ -194,4 +233,4 @@ def options_rows(
             B(text="✖️ Close", callback_data="flt:back_results"),
         ]
     )
-    return rows, paged.page, paged.total_pages
+    return rows, page, total

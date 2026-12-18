@@ -6,6 +6,7 @@ from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Set
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 from config import get_settings
@@ -246,6 +247,9 @@ async def execute_search_and_reply(
             await reply_to_message.answer(text, reply_markup=kb, parse_mode="HTML")
         else:
             await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
     finally:
         if loading_task:
             _bg(_delete_loading(loading_task))
@@ -313,6 +317,7 @@ async def cb_search_page(
     if not query:
         await callback.answer("Session expired. Please send a new search.", show_alert=True)
         return
+    await callback.answer()  # stop the button spinner immediately
     await execute_search_and_reply(
         bot=bot,
         chat_id=callback.message.chat.id,
@@ -327,7 +332,6 @@ async def cb_search_page(
         edit_message=callback.message,
         page=page,
     )
-    await callback.answer()
 
 
 @router.callback_query(F.data == "fj:verify")

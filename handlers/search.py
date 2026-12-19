@@ -103,6 +103,23 @@ async def _bookkeeping(
     await asyncio.gather(*jobs, return_exceptions=True)
 
 
+def _compress_numbers(nums: List[int]) -> str:
+    """[1,2,3,4,7,9,10] -> '1-4, 7, 9-10'"""
+    nums = sorted(set(nums))
+    if not nums:
+        return ""
+    ranges: List[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+        start = prev = n
+    ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+    return ", ".join(ranges)
+
+
 def format_search_response(resp: SearchResponse, page: int, page_size: int) -> tuple[str, List[Dict[str, Any]], int, int, bool, bool]:
     raw_items = [asdict(i) for i in resp.items]
     paged = paginate_sequence(raw_items, page=page, page_size=page_size)
@@ -120,18 +137,26 @@ def format_search_response(resp: SearchResponse, page: int, page_size: int) -> t
         f"🔎 <b>Search Results: {query_display}</b>",
         f"Found <b>{resp.total_count}</b> matching result(s). (Page {paged.page}/{paged.total_pages})\n",
     ]
-    for item in paged.items:
+    for idx, item in enumerate(paged.items, start=paged.start_index + 1):
         lines.append("━━━━━━━━━━━━━━")
         title = escape_html(item["title"])
+        new_tag = " 🆕" if item.get("is_new") else ""
         if item["item_type"] == "show":
             seasons = item.get("available_seasons") or []
             if seasons:
-                lines.append(f"🎬 <b>{title.upper()}</b>")
+                lines.append(f"<b>{idx}.</b> 🎬 <b>{title.upper()}</b>{new_tag}")
                 lines.append(f"📺 <b>Available Seasons:</b> {', '.join(f'S{s}' for s in seasons[:8])}")
+                if item.get("episode_numbers"):
+                    eps = item["episode_numbers"]
+                    lines.append(f"🎞 <b>Episodes:</b> {_compress_numbers(eps)} ({len(eps)})")
+                if item.get("pack_seasons"):
+                    lines.append(
+                        "📦 <b>Complete Season:</b> " + ", ".join(f"S{x}" for x in item["pack_seasons"][:8])
+                    )
             else:
                 part_str = f" – {escape_html(item['part_label'].upper())}" if item.get("part_label") else ""
                 yr_str = f" ({item['year']})" if item.get("year") else ""
-                lines.append(f"🎬 <b>{title.upper()}{part_str}{yr_str}</b>")
+                lines.append(f"<b>{idx}.</b> 🎬 <b>{title.upper()}{part_str}{yr_str}</b>{new_tag}")
             if item.get("episode_count"):
                 lines.append(f"📁 <b>Indexed Files:</b> {item['episode_count']}")
             if item.get("available_qualities"):
@@ -141,7 +166,7 @@ def format_search_response(resp: SearchResponse, page: int, page_size: int) -> t
         else:
             s_num = item.get("season_number")
             e_num = item.get("episode_number")
-            header = f"🎬 <b>{title.upper()}"
+            header = f"<b>{idx}.</b> 🎬 <b>{title.upper()}"
             if s_num is not None:
                 header += f" – SEASON {s_num}"
             if e_num is not None:
@@ -231,7 +256,10 @@ async def execute_search_and_reply(
     text, page_items, cur_page, total_pages, has_prev, has_next = format_search_response(
         resp, page=page, page_size=settings.search_results_page_size
     )
-    kb = search_results_keyboard(page_items, cur_page, total_pages, has_prev, has_next)
+    kb = search_results_keyboard(
+        page_items, cur_page, total_pages, has_prev, has_next,
+        start_index=(cur_page - 1) * settings.search_results_page_size,
+    )
 
     summary = fp.active_filters_lines(session.filters)
     if summary:

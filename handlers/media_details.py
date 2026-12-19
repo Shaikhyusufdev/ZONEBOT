@@ -95,6 +95,7 @@ async def cb_nav_back(
     seasons_repo: SeasonRepository,
     episodes_repo: EpisodeRepository,
     permissions: PermissionService,
+    media_repo: MediaRepository,
 ) -> None:
     from handlers.search import execute_search_and_reply
 
@@ -109,7 +110,11 @@ async def cb_nav_back(
         ep_nums = sorted([e["episode_number"] for e in episodes])
         show = await shows_repo.get_by_id(show_id)
         settings = get_settings()
-        kb, cur_p, tot_p, _ = episode_browser_keyboard(show_id, int(s_num), ep_nums, int(page), settings.default_page_size)
+        season_docs = await media_repo.find_media(show_id=show_id, season_number=int(s_num), limit=500)
+        has_pack = any(d.get("episode_number") is None for d in season_docs)
+        kb, cur_p, tot_p, _ = episode_browser_keyboard(
+            show_id, int(s_num), ep_nums, int(page), settings.default_page_size, has_pack=has_pack
+        )
         title = escape_html(show["canonical_title"].upper()) if show else "SHOW"
         await callback.message.edit_text(
             f"🎬 <b>{title}</b>\n📺 <b>SEASON {s_num}</b>\n\nAvailable Episodes: <b>{len(ep_nums)}</b> (Page {cur_p}/{tot_p})",

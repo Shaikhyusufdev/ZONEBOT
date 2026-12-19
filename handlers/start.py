@@ -1,11 +1,21 @@
 """Start, Home, Help, and Back navigation handlers."""
 
-from aiogram import F, Router
-from aiogram.filters import CommandStart, Command
+import base64
+import binascii
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 
+from config import get_settings
+from database.shows import ShowRepository
+from database.statistics import StatisticsRepository
+from database.users import UserRepository
+from handlers.search import execute_search_and_reply
 from keyboards.user import back_home_keyboard, main_menu_keyboard
+from services.force_join import ForceJoinService
 from services.permissions import PermissionService
+from services.search_engine import SearchEngine
 from utils.session import SessionManager
 
 router = Router(name="start")
@@ -46,6 +56,89 @@ HELP_TEXT = (
     "💎 <b>100% FREE:</b>\n"
     "All searches and downloads are completely free and unlimited."
 )
+
+
+def encode_query(text: str) -> str:
+    """Search text -> deep-link payload (A-Z a-z 0-9 _ - only, max 64 chars)."""
+    raw = base64.urlsafe_b64encode(text.strip().encode("utf-8")).decode("ascii").rstrip("=")
+    return "s_" + raw
+
+
+def decode_payload(payload: str) -> str:
+    """Deep-link payload -> search text. 's_<base64>' or a plain slug like 'call_me_bae'."""
+    payload = (payload or "").strip()
+    if payload.startswith("s_"):
+        body = payload[2:]
+        try:
+            return base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8").strip()
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return ""
+    return payload.replace("_", " ").replace("-", " ").strip()
+
+
+@router.message(CommandStart(deep_link=True))
+async def cmd_start_deeplink(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    sessions: SessionManager,
+    search_engine: SearchEngine,
+    force_join: ForceJoinService,
+    users_repo: UserRepository,
+    stats_repo: StatisticsRepository,
+    shows_repo: ShowRepository,
+    permissions: PermissionService,
+    db,
+) -> None:
+    """t.me/<bot>?start=<payload>  -> run that search automatically."""
+    query = decode_payload(command.args or "")
+    if not query:
+        await cmd_start(message, permissions, sessions, db)
+        return
+
+    session = await sessions.get(message.from_user.id)
+    session.filters = {}
+    session.selected_season = None
+    session.selected_episode = None
+    session.awaiting_input = None
+    await sessions.save(session)
+
+    await execute_search_and_reply(
+        bot=bot,
+        chat_id=message.chat.id,
+        user_id=message.from_user.id,
+        query=query,
+        search_engine=search_engine,
+        sessions=sessions,
+        force_join=force_join,
+        users_repo=users_repo,
+        stats_repo=stats_repo,
+        shows_repo=shows_repo,
+        reply_to_message=message,
+        page=1,
+    )
+
+
+@router.message(Command("link"))
+async def cmd_link(message: Message, command: CommandObject, permissions: PermissionService) -> None:
+    """Admin helper: /link call me bae  ->  shareable auto-search link."""
+    uid = message.from_user.id
+    if not (permissions.is_super_admin(uid) or await permissions.is_admin(uid)):
+        return
+    text = (command.args or "").strip()
+    if not text:
+        await message.answer("Use: <code>/link call me bae</code>", parse_mode="HTML")
+        return
+    payload = encode_query(text)
+    if len(payload) > 64:
+        await message.answer("❌ Text bahut lamba hai, chhota naam likho.")
+        return
+    username = get_settings().bot_username.lstrip("@")
+    await message.answer(
+        f"🔗 <b>Link for:</b> {text}\n\n<code>https://t.me/{username}?start={payload}</code>",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
 
 
 @router.message(CommandStart())

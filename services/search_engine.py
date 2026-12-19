@@ -260,8 +260,12 @@ class SearchEngine:
                 if not (ms.normalized_match or ms.alias_match or ms.fuzzy_score >= 75.0 or ms.token_score >= 95.0):
                     continue
                 s_seasons = await self.seasons_repo.get_seasons_for_show(s["show_id"])
-                s_nums = sorted([sn["season_number"] for sn in s_seasons], reverse=True)
                 media_docs = await self.media_repo.find_media(show_id=s["show_id"], filters=merged_filters, limit=500)
+                s_nums = sorted(
+                    {sn["season_number"] for sn in s_seasons}
+                    | {m["season_number"] for m in media_docs if m.get("season_number") is not None},
+                    reverse=True,
+                )
                 if merged_filters and not media_docs:
                     continue
                 qualities = sorted({m.get("quality", "Unknown") for m in media_docs if m.get("quality") and m.get("quality") != "Unknown"})

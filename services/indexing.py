@@ -19,6 +19,9 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 _LOCK_STRIPES = 256
+import re as _re_mod
+
+_GENERIC_NAME = _re_mod.compile(r"^media_\d+\.\w+$", _re_mod.IGNORECASE)
 
 
 class IndexingService:
@@ -42,6 +45,22 @@ class IndexingService:
         # LIVE files (forwarded / posted to a source channel) have priority:
         # while any live file is being indexed, the bulk indexer waits.
         self._live_active = 0
+
+    @staticmethod
+    def _filename_from_caption(filename: str, caption: Optional[str]) -> str:
+        """Videos often have NO file name (we then get 'media_123.mkv'). The caption usually
+        holds the real name, so use its first line instead."""
+        import re as _re
+
+        if not _GENERIC_NAME.match(filename or "") or not caption:
+            return filename
+        first = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
+        first = _re.sub(r"[^\w\s\-\.\+\[\]\(\)&']", " ", first, flags=_re.UNICODE)
+        first = _re.sub(r"\s+", " ", first).strip()
+        if len(first) < 3:
+            return filename
+        ext = filename.rsplit(".", 1)[-1] if "." in filename else "mkv"
+        return f"{first}.{ext}"
 
     def _lock_for(self, normalized_title: str) -> asyncio.Lock:
         key = zlib.crc32((normalized_title or "").encode("utf-8")) % _LOCK_STRIPES
@@ -88,6 +107,7 @@ class IndexingService:
         source_message_id: Optional[int],
         caption: Optional[str],
     ) -> tuple[Dict[str, Any], bool]:
+        filename = self._filename_from_caption(filename, caption)
         meta = extract_metadata(filename, caption=caption)
 
         async with self._lock_for(meta.normalized_title):

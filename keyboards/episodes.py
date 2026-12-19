@@ -29,13 +29,13 @@ def episode_browser_keyboard(
 
     buttons = [
         InlineKeyboardButton(
-            text=f"Episode {ep}",
+            text=str(ep),
             callback_data=f"ep:select:{show_id}:{season_number}:{ep}",
         )
         for ep in paged.items
     ]
-    for i in range(0, len(buttons), 2):
-        builder.row(*buttons[i : i + 2])
+    for i in range(0, len(buttons), 5):
+        builder.row(*buttons[i : i + 5])
 
     nav_row = []
     if paged.has_prev:

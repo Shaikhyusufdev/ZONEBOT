@@ -1,5 +1,6 @@
 """Redis-backed search and navigation state management."""
 
+import asyncio
 import json
 import time
 from dataclasses import asdict, dataclass, field
@@ -51,46 +52,62 @@ class SearchSession:
 
 
 class SessionManager:
-    """Manages expiring user search sessions in Redis with in-memory fallback."""
+    """Search sessions. Memory is the primary store (instant); Redis is a backup that is
+    written in the background, so a tap never waits for a cross-region Redis round trip.
+    (The bot runs as ONE instance, so memory is always the freshest copy.)"""
 
     def __init__(self, redis_client: Optional[Any] = None, ttl_seconds: int = 3600):
         self.redis = redis_client
         self.ttl = ttl_seconds
         self._memory_store: Dict[int, tuple[float, str]] = {}
+        self._bg: set = set()
 
     def _key(self, user_id: int) -> str:
         return f"zonenox:session:{user_id}"
 
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    async def _redis_set(self, key: str, raw: str) -> None:
+        try:
+            await self.redis.setex(key, self.ttl, raw)
+        except Exception:
+            pass
+
     async def get(self, user_id: int) -> SearchSession:
-        if self.redis is not None:
-            try:
-                raw = await self.redis.get(self._key(user_id))
-                if raw:
-                    return SearchSession.from_json(raw)
-            except Exception:
-                pass
         entry = self._memory_store.get(user_id)
         if entry:
             expires_at, raw = entry
             if expires_at > time.time():
                 return SearchSession.from_json(raw)
             self._memory_store.pop(user_id, None)
+        if self.redis is not None:  # e.g. first request after a restart
+            try:
+                raw = await self.redis.get(self._key(user_id))
+                if raw:
+                    session = SearchSession.from_json(raw)
+                    self._memory_store[user_id] = (time.time() + self.ttl, raw)
+                    return session
+            except Exception:
+                pass
         return SearchSession(user_id=user_id)
 
     async def save(self, session: SearchSession) -> None:
         raw = session.to_json()
-        if self.redis is not None:
-            try:
-                await self.redis.setex(self._key(session.user_id), self.ttl, raw)
-                return
-            except Exception:
-                pass
+        if len(self._memory_store) > 20000:
+            now = time.time()
+            for uid in [u for u, (exp, _) in self._memory_store.items() if exp <= now]:
+                self._memory_store.pop(uid, None)
         self._memory_store[session.user_id] = (time.time() + self.ttl, raw)
+        if self.redis is not None:
+            self._spawn(self._redis_set(self._key(session.user_id), raw))
 
     async def clear(self, user_id: int) -> None:
+        self._memory_store.pop(user_id, None)
         if self.redis is not None:
             try:
                 await self.redis.delete(self._key(user_id))
             except Exception:
                 pass
-        self._memory_store.pop(user_id, None)

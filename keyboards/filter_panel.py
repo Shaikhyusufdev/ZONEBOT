@@ -121,7 +121,7 @@ def _is_panel_button(btn: InlineKeyboardButton) -> bool:
 
 
 def is_open(markup: Optional[InlineKeyboardMarkup]) -> bool:
-    return any((b.callback_data or "") == "flt:apply" for r in rows_of(markup) for b in r)
+    return any((b.callback_data or "").startswith("flt:cat:") for r in rows_of(markup) for b in r)
 
 
 def strip_panel(rows: List[Row]) -> List[Row]:
@@ -180,9 +180,7 @@ def main_rows(active_filters: Optional[Dict[str, Any]]) -> List[Row]:
             B(text=_mark(a, "🎬 Episode", "episode"), callback_data="flt:cat:episode:1"),
         ],
         [
-            B(text="✅ Apply", callback_data="flt:apply"),
-            B(text="🔄 Reset", callback_data="flt:reset"),
-            B(text="✖️ Close", callback_data="flt:back_results"),
+            B(text="🔄 Reset Filters", callback_data="flt:reset"),
         ],
     ]
 
@@ -228,9 +226,8 @@ def options_rows(
 
     rows.append(
         [
-            B(text="✅ Apply", callback_data="flt:apply"),
             B(text="🔙 Filters", callback_data="flt:menu"),
-            B(text="✖️ Close", callback_data="flt:back_results"),
+            B(text="🔄 Reset", callback_data="flt:reset"),
         ]
     )
     return rows, page, total

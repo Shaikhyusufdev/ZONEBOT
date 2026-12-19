@@ -13,10 +13,19 @@ def episode_browser_keyboard(
     episode_numbers: List[int],
     page: int = 1,
     page_size: int = 20,
+    has_pack: bool = False,
 ) -> tuple[InlineKeyboardMarkup, int, int, List[int]]:
     sorted_eps = sorted(set(episode_numbers))
     paged = paginate_sequence(sorted_eps, page=page, page_size=page_size)
     builder = InlineKeyboardBuilder()
+
+    if has_pack:
+        builder.row(
+            InlineKeyboardButton(
+                text="📦 Complete Season (Full Pack)",
+                callback_data=f"ep:pack:{show_id}:{season_number}",
+            )
+        )
 
     buttons = [
         InlineKeyboardButton(

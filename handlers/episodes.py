@@ -22,6 +22,7 @@ async def cb_open_episodes(
     callback: CallbackQuery,
     shows_repo: ShowRepository,
     episodes_repo: EpisodeRepository,
+    media_repo: MediaRepository,
     sessions: SessionManager,
 ) -> None:
     parts = callback.data.split(":")
@@ -36,7 +37,10 @@ async def cb_open_episodes(
 
     episodes = await episodes_repo.get_episodes_for_season(show_id, season_num)
     ep_nums = sorted([e["episode_number"] for e in episodes])
-    if not ep_nums:
+    # Complete-season files have NO episode number, so they are not in `episodes`.
+    season_docs = await media_repo.find_media(show_id=show_id, season_number=season_num, limit=500)
+    has_pack = any(d.get("episode_number") is None for d in season_docs)
+    if not ep_nums and not has_pack:
         await callback.answer(f"No episodes indexed for Season {season_num}.", show_alert=True)
         return
 
@@ -47,6 +51,7 @@ async def cb_open_episodes(
         episode_numbers=ep_nums,
         page=page,
         page_size=settings.default_page_size,
+        has_pack=has_pack,
     )
 
     session = await sessions.get(callback.from_user.id)
@@ -57,13 +62,15 @@ async def cb_open_episodes(
     session.push_menu(f"episodes:{show_id}:{season_num}:{cur_page}")
     await sessions.save(session)
 
-    range_lbl = compute_range_label(page_nums, prefix="Episodes ")
+    range_lbl = compute_range_label(page_nums, prefix="Episodes ") if page_nums else "-"
     text = (
         f"🎬 <b>{escape_html(show['canonical_title'].upper())}</b>\n"
         f"📺 <b>SEASON {season_num}</b>\n\n"
         f"Available Episodes: <b>{len(ep_nums)}</b> ({range_lbl})\n"
         f"Page {cur_page}/{total_pages}"
     )
+    if has_pack:
+        text += "\n📦 Complete season pack is available."
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
@@ -123,6 +130,46 @@ async def cb_select_episode(
         InlineKeyboardButton(text="🔙 Back to Episodes", callback_data=f"episodes:open:{show_id}:{season_num}:{session.episode_page}")
     )
     await callback.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ep:pack:"))
+async def cb_season_pack(
+    callback: CallbackQuery,
+    shows_repo: ShowRepository,
+    media_repo: MediaRepository,
+    sessions: SessionManager,
+) -> None:
+    """Complete-season files (season set, no episode number)."""
+    parts = callback.data.split(":")
+    show_id = parts[2]
+    season_num = int(parts[3])
+
+    docs = await media_repo.find_media(show_id=show_id, season_number=season_num, limit=500)
+    packs = [d for d in docs if d.get("episode_number") is None]
+    if not packs:
+        await callback.answer("❌ No complete-season file found.", show_alert=True)
+        return
+    if len(packs) == 1:
+        await render_media_details(callback, packs[0], sessions)
+        return
+
+    show = await shows_repo.get_by_id(show_id)
+    title = escape_html(show["canonical_title"].upper()) if show else "MEDIA"
+    builder = InlineKeyboardBuilder()
+    for d in packs[:40]:
+        builder.row(
+            InlineKeyboardButton(
+                text=f"📥 {d.get('quality', 'Unknown')} • {d.get('language', 'Unknown')} • {format_file_size(d.get('file_size'))}"[:60],
+                callback_data=f"media:view:{d['media_id']}",
+            )
+        )
+    builder.row(InlineKeyboardButton(text="🔙 Back to Episodes", callback_data=f"episodes:open:{show_id}:{season_num}:1"))
+    await callback.message.edit_text(
+        f"🎬 <b>{title}</b>\n📦 <b>Season {season_num} • Complete</b>\n\nSelect a file:",
+        reply_markup=builder.as_markup(),
+        parse_mode="HTML",
+    )
     await callback.answer()
 
 

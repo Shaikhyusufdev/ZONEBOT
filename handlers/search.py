@@ -177,6 +177,8 @@ async def execute_search_and_reply(
     page: int = 1,
     quiet: bool = False,
     with_filter_panel: bool = False,
+    panel_category: Optional[str] = None,
+    panel_page: int = 1,
 ) -> None:
     """quiet=True: no loading message, and no reply at all when nothing is found
     (used for plain-name triggers in groups).
@@ -234,9 +236,13 @@ async def execute_search_and_reply(
     summary = fp.active_filters_lines(session.filters)
     if summary:
         text += f"\n\n🎛 <b>Active Filters:</b>\n{summary}"
-    panel_open = True
-    if panel_open:
-        kb = fp.with_panel(fp.rows_of(kb), fp.main_rows(session.filters))
+    # Filter rows are ALWAYS visible under the results. If a category is open
+    # (user just tapped an option), its options stay open so more can be picked.
+    if panel_category:
+        panel_rows, _, _ = fp.options_rows(panel_category, session.filters.get(panel_category), panel_page)
+    else:
+        panel_rows = fp.main_rows(session.filters)
+    kb = fp.with_panel(fp.rows_of(kb), panel_rows)
 
     try:
         if edit_message:

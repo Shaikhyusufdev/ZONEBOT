@@ -1,16 +1,8 @@
-"""Filter handlers. The filter panel appears BELOW the results, in the same message.
+"""Filter handlers. The filter rows are ALWAYS visible BELOW the results.
 
-Speed design:
-  * Option lists are fixed (keyboards/filter_panel.py) -> no database queries.
-  * While the panel is open, selections live in an in-memory "draft" -> taps on
-    options / pages / categories do NO Redis or MongoDB call, only one Telegram
-    call (edit keyboard) and the callback answer, both sent in parallel.
-  * Redis/DB are touched only on Open (1 read) and Apply/Reset (read + write + search).
-
-Open  : results stay as they are, filter rows are appended under them.
-Apply : draft is saved, results re-rendered with the filters, panel stays below.
-Reset : filters cleared, unfiltered results re-rendered, panel stays below.
-Close : panel removed, '🎛 Filters' button comes back.
+Tap an option -> the filter is saved and the results refresh immediately
+(no Apply button). Tap the same option again to remove it.
+Reset clears every filter.
 """
 
 import asyncio
@@ -72,21 +64,6 @@ async def _load_dynamic_options(
 
 
 # ------------------------------------------------------------------- helpers
-def _remember(user_id: int, filters: Dict[str, Any]) -> None:
-    if len(_drafts) > 5000:
-        _drafts.clear()
-    _drafts[user_id] = filters
-
-
-async def _get_draft(user_id: int, sessions: SessionManager) -> Dict[str, Any]:
-    draft = _drafts.get(user_id)
-    if draft is None:  # e.g. after a restart: fall back to the saved session once
-        session = await sessions.get(user_id)
-        draft = dict(session.filters or {})
-        _remember(user_id, draft)
-    return draft
-
-
 async def _edit_markup(message: Any, markup: InlineKeyboardMarkup) -> None:
     try:
         await message.edit_reply_markup(reply_markup=markup)
@@ -95,11 +72,18 @@ async def _edit_markup(message: Any, markup: InlineKeyboardMarkup) -> None:
             raise
 
 
+async def _answer_and_edit(callback: CallbackQuery, markup: InlineKeyboardMarkup) -> None:
+    await callback.answer()
+    await _edit_markup(callback.message, markup)
+
+
 async def _render_filtered_docs(
     callback: CallbackQuery,
     session: Any,
     media_repo: MediaRepository,
     page: int = 1,
+    panel_category: str | None = None,
+    panel_page: int = 1,
 ) -> None:
     docs = await media_repo.find_media(
         show_id=session.selected_show_id,
@@ -147,7 +131,11 @@ async def _render_filtered_docs(
             text += f"\n\n<b>Active Filters:</b>\n{active}"
 
     builder.row(InlineKeyboardButton(text="🏠 Home", callback_data="nav:home"))
-    kb = fp.with_panel(builder.as_markup().inline_keyboard, fp.main_rows(session.filters))
+    if panel_category:
+        panel_rows, _, _ = fp.options_rows(panel_category, session.filters.get(panel_category), panel_page)
+    else:
+        panel_rows = fp.main_rows(session.filters)
+    kb = fp.with_panel(builder.as_markup().inline_keyboard, panel_rows)
     try:
         await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     except TelegramBadRequest as exc:
@@ -165,6 +153,8 @@ async def _apply_and_render(
     users_repo: UserRepository,
     stats_repo: StatisticsRepository,
     shows_repo: ShowRepository,
+    panel_category: str | None = None,
+    panel_page: int = 1,
 ) -> None:
     session = await sessions.get(callback.from_user.id)
     if session.original_query and not session.selected_show_id:
@@ -182,17 +172,13 @@ async def _apply_and_render(
             edit_message=callback.message,
             page=1,
             with_filter_panel=True,
+            panel_category=panel_category,
+            panel_page=panel_page,
         )
         return
-    await _render_filtered_docs(callback, session, media_repo, page=1)
-
-
-async def _save_draft_to_session(user_id: int, sessions: SessionManager, draft: Dict[str, Any]) -> None:
-    session = await sessions.get(user_id)
-    session.filters = {k: v for k, v in draft.items() if v not in (None, "", [])}
-    if "season" in session.filters:
-        session.selected_season = session.filters["season"]
-    await sessions.save(session)
+    await _render_filtered_docs(
+        callback, session, media_repo, page=1, panel_category=panel_category, panel_page=panel_page
+    )
 
 
 # ------------------------------------------------------------------ callbacks
@@ -203,13 +189,10 @@ async def cb_filter_noop(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "flt:menu")
 async def cb_filter_menu(callback: CallbackQuery, sessions: SessionManager) -> None:
-    session = await sessions.get(callback.from_user.id)  # the only Redis read of this step
-    draft = dict(session.filters or {})
-    _remember(callback.from_user.id, draft)
-    markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), fp.main_rows(draft))
-async def _answer_and_edit(callback: CallbackQuery, markup: InlineKeyboardMarkup) -> None:
-    await callback.answer()
-    await _edit_markup(callback.message, markup)
+    """Back to the 5 category rows (also re-adds the panel if it was missing)."""
+    session = await sessions.get(callback.from_user.id)
+    markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), fp.main_rows(session.filters))
+    await _answer_and_edit(callback, markup)
 
 
 @router.callback_query(F.data.startswith("flt:cat:"))
@@ -217,29 +200,48 @@ async def cb_filter_category(callback: CallbackQuery, sessions: SessionManager) 
     parts = callback.data.split(":")
     category = parts[2]
     page = int(parts[3]) if len(parts) > 3 else 1
-    draft = await _get_draft(callback.from_user.id, sessions)
-    panel_rows, _, _ = fp.options_rows(category, draft.get(category), page)
+    session = await sessions.get(callback.from_user.id)
+    panel_rows, _, _ = fp.options_rows(category, (session.filters or {}).get(category), page)
     markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), panel_rows)
     await _answer_and_edit(callback, markup)
 
 
 @router.callback_query(F.data.startswith("flt:set:"))
-async def cb_filter_set(callback: CallbackQuery, sessions: SessionManager) -> None:
+async def cb_filter_set(
+    callback: CallbackQuery,
+    bot: Bot,
+    media_repo: MediaRepository,
+    search_engine: SearchEngine,
+    sessions: SessionManager,
+    force_join: ForceJoinService,
+    users_repo: UserRepository,
+    stats_repo: StatisticsRepository,
+    shows_repo: ShowRepository,
+) -> None:
+    """Tap on an option = filter is applied right away (no Apply button)."""
     parts = callback.data.split(":")
     category = parts[2]
     val_str = parts[3]
     page = int(parts[4]) if len(parts) > 4 else 1
 
     parsed_val: Any = int(val_str) if category in ("season", "episode", "year", "source_id") else val_str
-    draft = await _get_draft(callback.from_user.id, sessions)
-    if draft.get(category) == parsed_val:
-        draft.pop(category, None)
-    else:
-        draft[category] = parsed_val
 
-    panel_rows, _, _ = fp.options_rows(category, draft.get(category), page)
-    markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), panel_rows)
-    await _answer_and_edit(callback, markup)
+    session = await sessions.get(callback.from_user.id)
+    filters = dict(session.filters or {})
+    if filters.get(category) == parsed_val:
+        filters.pop(category, None)  # tap again = remove
+    else:
+        filters[category] = parsed_val
+    session.filters = filters
+    if category == "season":
+        session.selected_season = filters.get("season")
+    await sessions.save(session)
+
+    await callback.answer("⏳")
+    await _apply_and_render(
+        callback, bot, media_repo, search_engine, sessions, force_join, users_repo, stats_repo, shows_repo,
+        panel_category=category, panel_page=page,
+    )
 
 
 @router.callback_query(F.data == "flt:reset")
@@ -254,10 +256,11 @@ async def cb_filter_reset(
     stats_repo: StatisticsRepository,
     shows_repo: ShowRepository,
 ) -> None:
-    await callback.answer("🔄 Resetting...")
-    draft: Dict[str, Any] = {}
-    _remember(callback.from_user.id, draft)
-    await _save_draft_to_session(callback.from_user.id, sessions, draft)
+    await callback.answer("🔄 Reset")
+    session = await sessions.get(callback.from_user.id)
+    session.filters = {}
+    session.selected_season = None
+    await sessions.save(session)
     await _apply_and_render(
         callback, bot, media_repo, search_engine, sessions, force_join, users_repo, stats_repo, shows_repo
     )
@@ -275,9 +278,8 @@ async def cb_filter_apply(
     stats_repo: StatisticsRepository,
     shows_repo: ShowRepository,
 ) -> None:
-    await callback.answer("⏳ Applying...")
-    draft = await _get_draft(callback.from_user.id, sessions)
-    await _save_draft_to_session(callback.from_user.id, sessions, draft)
+    """Old messages may still have an Apply button: just refresh the results."""
+    await callback.answer("⏳")
     await _apply_and_render(
         callback, bot, media_repo, search_engine, sessions, force_join, users_repo, stats_repo, shows_repo
     )
@@ -296,8 +298,8 @@ async def cb_filtered_page(
 
 
 @router.callback_query(F.data == "flt:back_results")
-async def cb_filter_close(callback: CallbackQuery) -> None:
-    """Close the panel: results stay, '🎛 Filters' button returns."""
-    _drafts.pop(callback.from_user.id, None)
-    markup = fp.without_panel(fp.rows_of(callback.message.reply_markup))
+async def cb_filter_close(callback: CallbackQuery, sessions: SessionManager) -> None:
+    """Old messages may still have a Close button: just show the category rows again."""
+    session = await sessions.get(callback.from_user.id)
+    markup = fp.with_panel(fp.rows_of(callback.message.reply_markup), fp.main_rows(session.filters))
     await _answer_and_edit(callback, markup)

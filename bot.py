@@ -25,6 +25,7 @@ from handlers import (
     episodes,
     filters,
     group_search,
+    maintenance,
     media_details,
     quick_filters,
     search,
@@ -178,6 +179,7 @@ async def main() -> None:
         trending.router,
         admin.router,
         bulk_index.router,  # must be before super_admin
+        maintenance.router,
         super_admin.router,
         seasons.router,
         episodes.router,
@@ -204,6 +206,7 @@ async def main() -> None:
         # Stop bulk-index tasks FIRST, otherwise they keep using MongoDB after
         # it is closed ("Cannot use MongoClient after close").
         await bulk_index.cancel_all_bulk()
+        await maintenance.cancel_all()
         await bot.session.close()
         if pyro_client is not None:
             try:

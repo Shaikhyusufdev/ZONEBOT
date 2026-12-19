@@ -5,6 +5,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from services.query_parser import LANGUAGE_ALIASES
 from utils.helpers import utc_now
 
 # Stored quality is "2160p / 4K"; this also catches 2K / UHD / 8K / 4320p.
@@ -33,6 +34,58 @@ def _split_languages(language: Any) -> List[str]:
     else:
         parts = [p.strip() for p in str(language).split("+")]
     return [p for p in parts if p and p.lower() != "unknown"]
+
+
+def _language_conditions(lang: str) -> Dict[str, Any]:
+    """Mongo condition for the language filter.
+
+    Hindi  -> every file that has Hindi in it: "Hindi", "Hindi + Tamil", multi-audio ...
+    dual   -> exactly 2 languages, multi -> 3 or more (or "Multi Audio").
+    Works for old records too (no `languages` list): it falls back to the text fields.
+    """
+    low = str(lang).strip().lower()
+    multi_text = {"language": {"$regex": "multi", "$options": "i"}}
+    if low == "dual":
+        return {
+            "$or": [
+                {"languages.1": {"$exists": True}, "languages.2": {"$exists": False}},
+                {"language": {"$regex": r"^[^+]+\+[^+]+$"}},
+            ]
+        }
+    if low in ("multi", "multi-audio"):
+        return {
+            "$or": [
+                {"languages.2": {"$exists": True}},
+                {"language": {"$regex": r"\+.*\+"}},
+                multi_text,
+            ]
+        }
+    # normal language: canonical name + its long aliases (hindi, ...) but not 3-letter codes
+    canonical = next((v for v in LANGUAGE_ALIASES.values() if v.lower() == low), str(lang))
+    names = {canonical.lower()} | {k for k, v in LANGUAGE_ALIASES.items() if v == canonical and len(k) > 3 and " " not in k and "-" not in k}
+    pattern = r"(?<![A-Za-z])(" + "|".join(re.escape(n) for n in sorted(names)) + r")(?![A-Za-z])"
+    return {
+        "$or": [
+            {"languages": canonical},
+            {"language": {"$regex": pattern, "$options": "i"}},
+            multi_text,  # multi-audio files can contain this language too
+            {"original_filename": {"$regex": pattern, "$options": "i"}},
+        ]
+    }
+
+
+def _quality_conditions(qual: str) -> Dict[str, Any]:
+    """720p -> also "480p / 720p / 1080p". Falls back to the filename for old records."""
+    if str(qual).lower() in ("2160p", "4k", "2160p / 4k"):
+        pattern = r"(?<![A-Za-z0-9])" + _HIGH_QUALITY_REGEX + r"(?![A-Za-z0-9])"
+    else:
+        pattern = rf"(?<!\d){re.escape(str(qual))}(?!\d)"
+    return {
+        "$or": [
+            {"quality": {"$regex": pattern, "$options": "i"}},
+            {"original_filename": {"$regex": pattern, "$options": "i"}},
+        ]
+    }
 
 
 class MediaRepository:
@@ -143,27 +196,13 @@ class MediaRepository:
             if filters.get("year") is not None:
                 query["year"] = int(filters["year"])
 
-            lang = filters.get("language")
-            if lang == "dual":
-                # exactly 2 languages
-                query["languages.1"] = {"$exists": True}
-                query["languages.2"] = {"$exists": False}
-            elif lang == "multi":
-                # 3 or more languages
-                query["languages.2"] = {"$exists": True}
-            elif lang:
-                # `languages` is a list; equality matches any element.
-                query["languages"] = lang
-
-            qual = filters.get("quality")
-            if qual:
-                # Stored quality can hold several values ("480p / 720p / 1080p"), so use a
-                # contains-match instead of equality.
-                if str(qual).lower() in ("2160p", "4k", "2160p / 4k"):
-                    pattern = _HIGH_QUALITY_REGEX
-                else:
-                    pattern = rf"(?<!\d){re.escape(str(qual))}(?!\d)"
-                query["quality"] = {"$regex": pattern, "$options": "i"}
+            conditions: List[Dict[str, Any]] = []
+            if filters.get("language"):
+                conditions.append(_language_conditions(filters["language"]))
+            if filters.get("quality"):
+                conditions.append(_quality_conditions(filters["quality"]))
+            if conditions:
+                query["$and"] = conditions
 
             if filters.get("category"):
                 query["category"] = filters["category"]

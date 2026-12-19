@@ -48,6 +48,19 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
     quality = "Unknown"
     release_type: Optional[str] = None
 
+    # 0. Everything AFTER the season/episode marker is an episode title (or tags), not
+    #    part of the show name: "Call Me Bae S01E04 Bae Cracks The Code" -> "Call Me Bae".
+    #    This keeps all episodes of one show under ONE show record.
+    cut = re.search(
+        r"\b(?:s\d{1,3}\s*[-.\s]*e?p?\d{0,4}|season\s*\d{1,3}|seazon\s*\d{1,3}|episode\s*\d{1,4})\b",
+        working,
+        flags=re.IGNORECASE,
+    )
+    if cut:
+        prefix = working[: cut.start()]
+        if re.search(r"[A-Za-z]{2,}", prefix):
+            working = prefix
+
     # 1. Combined SxxEyy
     comb = re.search(
         r"\b(?:s|season|seazon)\s*(\d{1,3})\s*[-.\s]*\s*(?:ep?|episode)\s*(\d{1,4})\b",
@@ -89,11 +102,16 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
             r"\b(?:chapter|chaptr|ch|part|pt)\s*[-:.]?\s*\d{1,2}\b", " ", working, flags=re.IGNORECASE
         )
 
-    # 4. Quality
-        qm = re.search(r"\b(480p|720p|1080p|1440p|2160p|4320p|4k|2k|8k|uhd)\b", full_text, flags=re.IGNORECASE)
-    if qm:
-        quality = QUALITY_ALIASES.get(qm.group(1).lower(), qm.group(1))
-        working = re.sub(r"\b(?:480p|720p|1080p|1440p|2160p|4320p|4k|2k|8k|uhd)\b", " ", working, flags=re.IGNORECASE)
+    # 4. Quality (collect ALL qualities, e.g. "480p 720p 1080p" -> "480p / 720p / 1080p")
+    q_pattern = r"\b(480p|720p|1080p|1440p|2160p|4320p|4k|2k|8k|uhd)\b"
+    found_q: list = []
+    for q in re.finditer(q_pattern, full_text, flags=re.IGNORECASE):
+        qname = QUALITY_ALIASES.get(q.group(1).lower(), q.group(1))
+        if qname not in found_q:
+            found_q.append(qname)
+    if found_q:
+        quality = " / ".join(found_q)
+        working = re.sub(q_pattern, " ", working, flags=re.IGNORECASE)
 
     # 5. Release type
     for rtype in RELEASE_TYPES:
@@ -103,7 +121,6 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
             break
 
     # 6. Language (collect ALL languages, e.g. "Hindi + Tamil")
-        # 6. Language (collect ALL languages, e.g. "Hindi + Tamil")
     lang_pattern = r"\b(" + "|".join(re.escape(k) for k in sorted(LANGUAGE_ALIASES.keys(), key=len, reverse=True)) + r")\b"
 
     def _valid_lang(text: str, m: "re.Match") -> bool:
@@ -118,6 +135,10 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
         lang_name = LANGUAGE_ALIASES.get(lm.group(1).lower())
         if lang_name and lang_name not in found_languages:
             found_languages.append(lang_name)
+    # "Dual Audio" / "Multi Audio" are not languages; keep them only if nothing else was found.
+    real_languages = [x for x in found_languages if x != "Multi-Audio"]
+    if real_languages:
+        found_languages = real_languages
     if found_languages:
         language = " + ".join(found_languages)
         working = re.sub(
@@ -136,6 +157,14 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
             year = cand_year
             working = rem
 
+    # 7b. Season-pack words must never become part of the show title
+    working = re.sub(
+        r"\b(complete|completed|full\s+season|all\s+episodes?|all\s+eps?|batch|pack)\b",
+        " ",
+        working,
+        flags=re.IGNORECASE,
+    )
+
     # 8. Strip common codec/audio tags from title
     working = re.sub(
                 r"\b(x264|x265|hevc|avc|h264|h265|10bit|8bit|aac|ac3|dts|atmos|esub|esubs|msub|nf|amzn|dsnp|dual|multi|audio|subs|hq|uncut|web|dl|rip)\b",
@@ -143,7 +172,7 @@ def extract_metadata(filename: str, caption: Optional[str] = None) -> ExtractedM
         working,
         flags=re.IGNORECASE,
     )
-    working = re.sub(r"[\[\]\(\)]", " ", working)
+    working = re.sub(r"[\[\]\(\)+&]", " ", working)
     clean_title = re.sub(r"\s+", " ", working).strip(" -_:")
     if part_label:
         display_title = f"{clean_title} {part_label}".strip()

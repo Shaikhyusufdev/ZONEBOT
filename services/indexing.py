@@ -39,6 +39,9 @@ class IndexingService:
         self.stats_repo = stats_repo
         # Same show -> same lock -> no duplicate-key races between parallel workers.
         self._locks = [asyncio.Lock() for _ in range(_LOCK_STRIPES)]
+        # LIVE files (forwarded / posted to a source channel) have priority:
+        # while any live file is being indexed, the bulk indexer waits.
+        self._live_active = 0
 
     def _lock_for(self, normalized_title: str) -> asyncio.Lock:
         key = zlib.crc32((normalized_title or "").encode("utf-8")) % _LOCK_STRIPES
@@ -53,8 +56,38 @@ class IndexingService:
         source_id: Optional[int] = None,
         source_message_id: Optional[int] = None,
         caption: Optional[str] = None,
+        _bulk: bool = False,
     ) -> tuple[Dict[str, Any], bool]:
-        """Extract metadata, classify show/season/episode, and store media record."""
+        """Extract metadata, classify show/season/episode, and store media record.
+
+        _bulk=True is used only by the bulk indexer. Everything else is a LIVE file
+        (new forward/post) and goes first."""
+        if _bulk:
+            while self._live_active > 0:
+                await asyncio.sleep(0.3)
+            return await self._index_payload(
+                filename, telegram_file_id, telegram_file_unique_id, file_size,
+                source_id, source_message_id, caption,
+            )
+        self._live_active += 1
+        try:
+            return await self._index_payload(
+                filename, telegram_file_id, telegram_file_unique_id, file_size,
+                source_id, source_message_id, caption,
+            )
+        finally:
+            self._live_active -= 1
+
+    async def _index_payload(
+        self,
+        filename: str,
+        telegram_file_id: str,
+        telegram_file_unique_id: Optional[str],
+        file_size: int,
+        source_id: Optional[int],
+        source_message_id: Optional[int],
+        caption: Optional[str],
+    ) -> tuple[Dict[str, Any], bool]:
         meta = extract_metadata(filename, caption=caption)
 
         async with self._lock_for(meta.normalized_title):
@@ -157,6 +190,7 @@ class IndexingService:
                         source_id=source_id,
                         source_message_id=msg.id,
                         caption=msg.caption,
+                        _bulk=True,
                     )
                     return "indexed" if created else "duplicate"
                 except Exception as exc:

@@ -30,7 +30,19 @@ async def fix_all(db: Any, shows_repo: ShowRepository, apply: bool, progress: Pr
     structure: Dict[str, Dict[int, Dict[Optional[int], list]]] = {}
     used_show_ids: Set[str] = set()
 
-    async for doc in media_col.find({}):
+    async def _iter_media(batch: int = 500):
+        # Short-lived cursors: Atlas closes long idle cursors (CursorNotFound).
+        last_id = None
+        while True:
+            q = {"_id": {"$gt": last_id}} if last_id is not None else {}
+            docs = await media_col.find(q).sort("_id", 1).limit(batch).to_list(length=batch)
+            if not docs:
+                return
+            last_id = docs[-1]["_id"]
+            for d in docs:
+                yield d
+
+    async for doc in _iter_media():
         total += 1
         fname = doc.get("original_filename") or ""
         if fname and not _GENERIC_NAME.match(fname):

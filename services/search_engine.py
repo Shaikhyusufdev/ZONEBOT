@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +32,9 @@ class SearchItem:
     episode_count: int = 0
     available_seasons: List[int] = field(default_factory=list)
     available_qualities: List[str] = field(default_factory=list)
+    episode_numbers: List[int] = field(default_factory=list)  # episodes indexed (all seasons)
+    pack_seasons: List[int] = field(default_factory=list)  # seasons with a complete-season file
+    is_new: bool = False  # a file was indexed in the last few minutes
     score: float = 0.0
     raw: Dict[str, Any] = field(default_factory=dict)
 
@@ -44,6 +48,27 @@ class SearchResponse:
     effective_season: Optional[int] = None
     effective_episode: Optional[int] = None
     matched_show: Optional[Dict[str, Any]] = None
+
+
+_NEW_WINDOW = timedelta(minutes=30)
+
+
+def _naive_utc(dt: Any) -> Optional[datetime]:
+    if not isinstance(dt, datetime):
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _freshness(docs: List[Dict[str, Any]]) -> bool:
+    """True if any file of this show was indexed in the last 30 minutes."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for d in docs:
+        added = _naive_utc(d.get("date_added"))
+        if added is not None and now - added <= _NEW_WINDOW:
+            return True
+    return False
 
 
 class SearchEngine:
@@ -241,6 +266,11 @@ class SearchEngine:
                     continue
                 qualities = sorted({m.get("quality", "Unknown") for m in media_docs if m.get("quality") and m.get("quality") != "Unknown"})
                 langs = sorted({m.get("language", "Unknown") for m in media_docs if m.get("language") and m.get("language") != "Unknown"})
+                ep_nums = sorted({m["episode_number"] for m in media_docs if m.get("episode_number") is not None})
+                pack_seasons = sorted(
+                    {m["season_number"] for m in media_docs
+                     if m.get("season_number") is not None and m.get("episode_number") is None}
+                )
                 items.append(
                     SearchItem(
                         item_type="show",
@@ -250,12 +280,17 @@ class SearchEngine:
                         category=s.get("category", "tv_show"),
                         available_seasons=s_nums,
                         available_qualities=qualities,
+                        episode_numbers=ep_nums,
+                        pack_seasons=pack_seasons,
+                        is_new=_freshness(media_docs),
                         language=", ".join(langs[:2]) if langs else None,
                         episode_count=len(media_docs),
                         score=ms.combined_score,
                         raw=s,
                     )
                 )
+            # Shows that just received a new file (forward / post) come first.
+            items.sort(key=lambda it: it.is_new, reverse=True)
             return SearchResponse(
                 parsed=parsed,
                 mode="shows" if items else "empty",

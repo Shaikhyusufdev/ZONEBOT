@@ -35,6 +35,7 @@ from handlers import (
     welcome_admin,
 )
 from middlewares.auth import AuthMiddleware
+from middlewares.early_answer import EarlyAnswerMiddleware
 from middlewares.logging import LoggingMiddleware
 from middlewares.rate_limit import RateLimitMiddleware
 from services.broadcast import BroadcastService
@@ -165,6 +166,7 @@ async def main() -> None:
         }
     )
 
+    dp.callback_query.outer_middleware(EarlyAnswerMiddleware())
     dp.update.middleware(LoggingMiddleware())
     dp.update.middleware(AuthMiddleware(users_repo=users_repo, stats_repo=stats_repo))
     dp.update.middleware(RateLimitMiddleware(redis_client=redis_client))

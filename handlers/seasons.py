@@ -4,6 +4,7 @@ from aiogram import F, Router
 from aiogram.types import CallbackQuery
 
 from config import get_settings
+from database.media import MediaRepository
 from database.seasons import SeasonRepository
 from database.shows import ShowRepository
 from keyboards.seasons import season_browser_keyboard
@@ -19,6 +20,7 @@ async def cb_open_seasons(
     callback: CallbackQuery,
     shows_repo: ShowRepository,
     seasons_repo: SeasonRepository,
+    media_repo: MediaRepository,
     sessions: SessionManager,
 ) -> None:
     parts = callback.data.split(":")
@@ -32,6 +34,9 @@ async def cb_open_seasons(
 
     seasons = await seasons_repo.get_seasons_for_show(show_id)
     season_nums = sorted([s["season_number"] for s in seasons])
+    # Also take seasons from the real files, so a freshly forwarded season is never missing.
+    file_seasons = await media_repo.get_distinct_values("season_number", {"show_id": show_id, "availability_status": "available"})
+    season_nums = sorted(set(season_nums) | {int(x) for x in file_seasons if x is not None})
     if not season_nums:
         await callback.answer("No seasons indexed for this show yet.", show_alert=True)
         return

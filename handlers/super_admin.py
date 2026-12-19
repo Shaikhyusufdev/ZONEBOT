@@ -28,6 +28,7 @@ from services.indexing import IndexingService
 from services.permissions import ALL_PERMISSIONS, PermissionService
 from services.source_manager import SourceManager
 from utils.helpers import escape_html, format_datetime
+from utils.logger import get_logger
 from utils.session import SessionManager
 
 router = Router(name="super_admin")
@@ -571,14 +572,39 @@ async def handle_admin_inputs(
 
 
 # --- Automatic Channel Post Indexing ---
+_warned_chats: dict = {}
+
+
+async def _notify_admins(bot: Bot, text: str) -> None:
+    for admin_id in get_settings().super_admin_ids:
+        try:
+            await bot.send_message(admin_id, text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
 @router.channel_post(F.document | F.video)
 async def handle_channel_post_indexing(
     message: Message,
+    bot: Bot,
     sources_repo: SourceRepository,
     indexing_service: IndexingService,
 ) -> None:
+    import time as _time
+
+    logger = get_logger("channel_index")
     source = await sources_repo.get_source(message.chat.id)
     if not source or not source.get("enabled"):
+        # Tell the admin (at most once per hour per chat) why a forwarded file was ignored.
+        now = _time.time()
+        if now - _warned_chats.get(message.chat.id, 0) > 3600:
+            _warned_chats[message.chat.id] = now
+            logger.warning("channel_post_ignored", chat_id=message.chat.id)
+            await _notify_admins(
+                bot,
+                f"⚠️ File aayi par index nahi hui: channel <code>{message.chat.id}</code> "
+                f"({escape_html(message.chat.title or '')}) Sources me add/enabled nahi hai.",
+            )
         return
 
     media_obj = message.document or message.video
@@ -586,14 +612,24 @@ async def handle_channel_post_indexing(
         return
 
     filename = getattr(media_obj, "file_name", None) or f"media_{message.message_id}.mkv"
-    _, created = await indexing_service.index_media_payload(
-        filename=filename,
-        telegram_file_id=media_obj.file_id,
-        telegram_file_unique_id=media_obj.file_unique_id,
-        file_size=getattr(media_obj, "file_size", 0) or 0,
-        source_id=message.chat.id,
-        source_message_id=message.message_id,
-        caption=message.caption,
-    )
+    try:
+        doc, created = await indexing_service.index_media_payload(
+            filename=filename,
+            telegram_file_id=media_obj.file_id,
+            telegram_file_unique_id=media_obj.file_unique_id,
+            file_size=getattr(media_obj, "file_size", 0) or 0,
+            source_id=message.chat.id,
+            source_message_id=message.message_id,
+            caption=message.caption,
+        )
+    except Exception as exc:
+        logger.error("live_index_failed", chat_id=message.chat.id, msg_id=message.message_id, error=str(exc))
+        await _notify_admins(
+            bot,
+            f"❌ Live index fail: <code>{escape_html(filename[:80])}</code>\n<code>{escape_html(str(exc)[:200])}</code>",
+        )
+        return
+    logger.info("live_indexed", title=doc.get("title"), season=doc.get("season_number"),
+                episode=doc.get("episode_number"), new=created)
     if created:
         await sources_repo.update_sync_progress(message.chat.id, message.message_id, increment_count=1)

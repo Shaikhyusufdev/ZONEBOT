@@ -40,6 +40,8 @@ async def cb_open_episodes(
     # Complete-season files have NO episode number, so they are not in `episodes`.
     season_docs = await media_repo.find_media(show_id=show_id, season_number=season_num, limit=500)
     has_pack = any(d.get("episode_number") is None for d in season_docs)
+    # Episode list comes from the real files too, so it can never miss an indexed episode.
+    ep_nums = sorted(set(ep_nums) | {d["episode_number"] for d in season_docs if d.get("episode_number") is not None})
     if not ep_nums and not has_pack:
         await callback.answer(f"No episodes indexed for Season {season_num}.", show_alert=True)
         return

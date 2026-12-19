@@ -112,6 +112,7 @@ async def cb_nav_back(
         settings = get_settings()
         season_docs = await media_repo.find_media(show_id=show_id, season_number=int(s_num), limit=500)
         has_pack = any(d.get("episode_number") is None for d in season_docs)
+        ep_nums = sorted(set(ep_nums) | {d["episode_number"] for d in season_docs if d.get("episode_number") is not None})
         kb, cur_p, tot_p, _ = episode_browser_keyboard(
             show_id, int(s_num), ep_nums, int(page), settings.default_page_size, has_pack=has_pack
         )

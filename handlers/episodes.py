@@ -101,6 +101,13 @@ async def cb_select_episode(
         episode_number=episode_num,
         filters=session.filters,
     )
+    filters_ignored = False
+    if not versions and session.filters:
+        # Active filters (language/quality...) hid every file: retry without them.
+        versions = await media_repo.find_media(
+            show_id=show_id, season_number=season_num, episode_number=episode_num,
+        )
+        filters_ignored = bool(versions)
     if not versions:
         await callback.answer("❌ No matching versions found for this episode.", show_alert=True)
         return

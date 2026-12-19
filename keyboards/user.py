@@ -28,24 +28,30 @@ def search_results_keyboard(
     total_pages: int,
     has_prev: bool,
     has_next: bool,
+    start_index: int = 0,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    for item in items:
+    for idx, item in enumerate(items, start=start_index + 1):
         itype = item.get("item_type")
         if itype == "show":
             show_id = item["show_id"]
-            if item.get("available_seasons"):
-                n = len(item["available_seasons"])
+            seasons = item.get("available_seasons") or []
+            if seasons:
+                n = len(seasons)
+                # Only one season -> skip the season menu and open its episodes directly.
+                cb = (
+                    f"episodes:open:{show_id}:{seasons[0]}:1" if n == 1 else f"seasons:open:{show_id}:1"
+                )
                 builder.row(
                     InlineKeyboardButton(
-                        text=f"📺 {item['title']} • {n} Season{'s' if n > 1 else ''}"[:60],
-                        callback_data=f"seasons:open:{show_id}:1",
+                        text=f"{idx}. 📺 {item['title']} • {n} Season{'s' if n > 1 else ''}"[:60],
+                        callback_data=cb,
                     )
                 )
             else:
                 builder.row(
                     InlineKeyboardButton(
-                        text=f"🎬 Open {item['title']}",
+                        text=f"{idx}. 🎬 {item['title']}"[:60],
                         callback_data=f"show:media:{show_id}:1",
                     )
                 )
@@ -62,7 +68,7 @@ def search_results_keyboard(
                 label_parts.append(item["language"])
             builder.row(
                 InlineKeyboardButton(
-                    text="📥 " + " • ".join(label_parts)[:60],
+                    text=f"{idx}. 📥 " + " • ".join(label_parts)[:55],
                     callback_data=f"media:view:{media_id}",
                 )
             )

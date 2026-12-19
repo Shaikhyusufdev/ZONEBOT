@@ -1,5 +1,6 @@
 """Media repository operations with dynamic filtering and composite identity."""
 
+import re
 import uuid
 from typing import Any, Dict, List, Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -155,10 +156,14 @@ class MediaRepository:
                 query["languages"] = lang
 
             qual = filters.get("quality")
-            if qual == "2160p":
-                query["quality"] = {"$regex": _HIGH_QUALITY_REGEX, "$options": "i"}
-            elif qual:
-                query["quality"] = qual
+            if qual:
+                # Stored quality can hold several values ("480p / 720p / 1080p"), so use a
+                # contains-match instead of equality.
+                if str(qual).lower() in ("2160p", "4k", "2160p / 4k"):
+                    pattern = _HIGH_QUALITY_REGEX
+                else:
+                    pattern = rf"(?<!\d){re.escape(str(qual))}(?!\d)"
+                query["quality"] = {"$regex": pattern, "$options": "i"}
 
             if filters.get("category"):
                 query["category"] = filters["category"]

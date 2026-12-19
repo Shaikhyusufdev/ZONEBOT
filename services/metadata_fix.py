@@ -30,12 +30,20 @@ async def fix_all(db: Any, shows_repo: ShowRepository, apply: bool, progress: Pr
     structure: Dict[str, Dict[int, Dict[Optional[int], list]]] = {}
     used_show_ids: Set[str] = set()
 
-    async def _iter_media(batch: int = 500):
+    async def _iter_media(batch: int = 200):
         # Short-lived cursors: Atlas closes long idle cursors (CursorNotFound).
         last_id = None
         while True:
             q = {"_id": {"$gt": last_id}} if last_id is not None else {}
-            docs = await media_col.find(q).sort("_id", 1).limit(batch).to_list(length=batch)
+            docs = None
+            for attempt in range(6):
+                try:
+                    docs = await media_col.find(q).sort("_id", 1).limit(batch).to_list(length=batch)
+                    break
+                except Exception:  # CursorNotFound / network hiccup: retry this batch
+                    await asyncio.sleep(2 * (attempt + 1))
+            if docs is None:
+                raise RuntimeError("Database read kept failing, run /fixdb apply again")
             if not docs:
                 return
             last_id = docs[-1]["_id"]

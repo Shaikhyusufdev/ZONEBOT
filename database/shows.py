@@ -1,5 +1,6 @@
 """Show repository operations."""
 
+import asyncio
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -82,7 +83,24 @@ class ShowRepository:
             "category": 1, "year": 1, "part_label": 1, "search_count": 1,
             "available_seasons": 1, "featured": 1,
         }
-        self._cache_docs = await self.col.find({}, proj).to_list(length=200000)
+        docs: List[Dict[str, Any]] = []
+        last_id = None
+        while True:  # short cursors in batches (Atlas drops long ones: CursorNotFound)
+            q = {"_id": {"$gt": last_id}} if last_id is not None else {}
+            batch = None
+            for attempt in range(5):
+                try:
+                    batch = await self.col.find(q, {**proj, "_id": 1}).sort("_id", 1).limit(2000).to_list(length=2000)
+                    break
+                except Exception:
+                    if attempt == 4:
+                        raise
+                    await asyncio.sleep(1 + attempt)
+            if not batch:
+                break
+            last_id = batch[-1]["_id"]
+            docs.extend(batch)
+        self._cache_docs = docs
         self._cache_ts = time.time()
         return self._cache_docs
 

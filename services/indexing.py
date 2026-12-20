@@ -249,6 +249,9 @@ class IndexingService:
                 newest_seen = max(newest_seen, max(m.id for m in batch))
                 offset = min(m.id for m in batch)
 
+                logger.info(
+                    "bulk_progress", source_id=source_id, at_message=offset, **counts
+                )
                 # Checkpoint after every finished batch.
                 await self.stats_repo.update_indexing_job(
                     job["job_id"],

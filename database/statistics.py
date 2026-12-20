@@ -205,10 +205,18 @@ class StatisticsRepository:
         job = await self.db.indexing_jobs.find_one(
             {"source_id": source_id, "job_type": "bulk"}, sort=[("started_at", -1)]
         )
-        if job and job.get("status") in ("running", "interrupted") and job.get("oldest_message_id", 0) > 0:
+        if job and job.get("status") in ("running", "interrupted", "paused") and job.get("oldest_message_id", 0) > 0:
             return job
         return None
 
     async def mark_stale_running_jobs(self) -> int:
         res = await self.db.indexing_jobs.update_many({"status": "running"}, {"$set": {"status": "interrupted"}})
         return res.modified_count
+
+    async def set_latest_bulk_status(self, source_id: int, status: str) -> None:
+        """Mark the newest bulk job of a source (paused / stopped)."""
+        await self.db.indexing_jobs.find_one_and_update(
+            {"source_id": source_id, "job_type": "bulk"},
+            {"$set": {"status": status}},
+            sort=[("started_at", -1)],
+        )

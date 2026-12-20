@@ -10,7 +10,7 @@ unfinished source from that checkpoint.
 
 import asyncio
 import os
-from typing import Any, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from aiogram import F, Bot, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton
@@ -27,6 +27,7 @@ logger = get_logger("bulk_index")
 
 _running: Set[int] = set()
 _tasks: Set[asyncio.Task] = set()
+_task_by_source: Dict[int, asyncio.Task] = {}
 
 
 def _admin_ids() -> List[int]:
@@ -97,7 +98,9 @@ def launch(
         _run_bulk(bot, notify_ids, indexing_service, pyro_client, source_id, title, offset_id)
     )
     _tasks.add(task)
+    _task_by_source[source_id] = task
     task.add_done_callback(_tasks.discard)
+    task.add_done_callback(lambda t, sid=source_id: _task_by_source.pop(sid, None) if _task_by_source.get(sid) is t else None)
     return True
 
 
@@ -132,8 +135,8 @@ async def auto_resume_all(
         for src in await sources_repo.list_sources(enabled_only=True):
             sid = src["source_id"]
             job = await stats_repo.get_resumable_bulk_job(sid)
-            if not job:
-                continue
+            if not job or job.get("status") == "paused":
+                continue  # paused by the admin: only the Resume button restarts it
             offset = int(job.get("oldest_message_id") or 0)
             title = str(src.get("title") or sid)
             if launch(bot, _admin_ids(), indexing_service, pyro_client, sid, title, offset):
@@ -180,9 +183,14 @@ async def cb_bulk_menu(
             sid = src["source_id"]
             title = str(src.get("title") or sid)
             if sid in _running:
-                label = f"⏳ {title}"
+                builder.row(
+                    InlineKeyboardButton(text=f"⏳ {title} • Pause/Stop"[:60], callback_data=f"sa:bulk_ctl:{sid}")
+                )
+                continue
+            job = await stats_repo.get_resumable_bulk_job(sid)
+            if job and job.get("status") == "paused":
+                label = f"⏸ Paused – Resume: {title}"
             else:
-                job = await stats_repo.get_resumable_bulk_job(sid)
                 label = f"▶️ Resume: {title}" if job else f"📥 {title}"
             builder.row(
                 InlineKeyboardButton(text=label[:60], callback_data=f"sa:bulk_run:{sid}")
@@ -211,7 +219,7 @@ async def cb_bulk_run(
 
     source_id = int(callback.data.split(":")[-1])
     if source_id in _running:
-        await callback.answer("Already running for this source.", show_alert=True)
+        await _show_ctl(callback, source_id)
         return
 
     title = str(source_id)
@@ -234,3 +242,74 @@ async def cb_bulk_run(
     )
     msg = "Resuming from checkpoint in background." if offset else "Bulk indexing started in background."
     await callback.answer(msg, show_alert=True)
+
+
+async def _show_ctl(callback: CallbackQuery, source_id: int) -> None:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="⏸ Pause", callback_data=f"sa:bulk_pause:{source_id}"),
+        InlineKeyboardButton(text="⏹ Stop", callback_data=f"sa:bulk_stop:{source_id}"),
+    )
+    builder.row(InlineKeyboardButton(text="🔙 Back", callback_data="sa:bulk_index"))
+    text = (
+        "⏳ <b>Bulk indexing is running</b>\n\n"
+        "⏸ <b>Pause</b>: roka jayega, checkpoint save rahega. Bulk menu se Resume kar sakte ho "
+        "(restart par apne aap resume NAHI hoga).\n"
+        "⏹ <b>Stop</b>: poori tarah band, checkpoint bhi hat jayega (agli baar shuru se, duplicates skip honge)."
+    )
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sa:bulk_ctl:"))
+async def cb_bulk_ctl(callback: CallbackQuery, permissions: PermissionService) -> None:
+    if not permissions.is_super_admin(callback.from_user.id):
+        await callback.answer("⛔ Restricted.", show_alert=True)
+        return
+    source_id = int(callback.data.split(":")[-1])
+    if source_id not in _running:
+        await callback.answer("Ye source abhi chal nahi raha.", show_alert=True)
+        return
+    await _show_ctl(callback, source_id)
+
+
+async def _halt(callback: CallbackQuery, stats_repo: StatisticsRepository, status: str) -> None:
+    if not callback.from_user:
+        return
+    source_id = int(callback.data.split(":")[-1])
+    task = _task_by_source.get(source_id)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    _running.discard(source_id)
+    # cancel path saved status "interrupted" + checkpoint; now mark the admin's choice.
+    await stats_repo.set_latest_bulk_status(source_id, status)
+    if status == "stopped":
+        await stats_repo.db.indexing_jobs.update_many(
+            {"source_id": source_id, "job_type": "bulk"}, {"$set": {"oldest_message_id": 0}}
+        )
+    word = "⏸ Paused. Bulk menu se Resume kar sakte ho." if status == "paused" else "⏹ Stopped."
+    await callback.message.edit_text(
+        f"{word}\n\n/superadmin kholkar Bulk Index menu dekho.", parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sa:bulk_pause:"))
+async def cb_bulk_pause(
+    callback: CallbackQuery, permissions: PermissionService, stats_repo: StatisticsRepository
+) -> None:
+    if not permissions.is_super_admin(callback.from_user.id):
+        await callback.answer("⛔ Restricted.", show_alert=True)
+        return
+    await _halt(callback, stats_repo, "paused")
+
+
+@router.callback_query(F.data.startswith("sa:bulk_stop:"))
+async def cb_bulk_stop(
+    callback: CallbackQuery, permissions: PermissionService, stats_repo: StatisticsRepository
+) -> None:
+    if not permissions.is_super_admin(callback.from_user.id):
+        await callback.answer("⛔ Restricted.", show_alert=True)
+        return
+    await _halt(callback, stats_repo, "stopped")

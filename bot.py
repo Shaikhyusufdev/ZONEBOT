@@ -3,6 +3,10 @@
 import asyncio
 import os
 
+from dotenv import load_dotenv
+
+load_dotenv()  # PC par .env ki values os.environ me bhi aayein (API_ID / API_HASH)
+
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode

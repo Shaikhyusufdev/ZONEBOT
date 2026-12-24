@@ -158,27 +158,25 @@ class SearchEngine:
 
         query_title_for_match = parsed.title
         part_number = parsed.part_number
-        if effective_season is None and parsed.ambiguous_number is not None:
-            number = parsed.ambiguous_number
-            base = compact_title(parsed.title)
+        number = part_number if part_number is not None else parsed.ambiguous_number
+        if number is not None and effective_season is None and effective_episode is None:
             # A series with this season wins over a movie part ("mirzapur 2")
-            has_season = any(
-                compact_title(s.get("normalized_title", "")) == base
+            has_season = part_number is None and any(
+                compact_title(s.get("normalized_title", "")) == compact_title(parsed.title)
                 and number in (s.get("available_seasons") or [])
                 for s in all_shows
             )
-            is_movie_part = not has_season and any(
-                re.search(rf"\b(?:chapter|part) {number}\b", s.get("normalized_title", ""))
-                and compact_title(s.get("normalized_title", "")).startswith(base)
-                for s in all_shows
-            )
+            if not has_season:
+                response = await self._part_search(parsed, number, all_shows, merged_filters)
+                if response:
+                    return response
+
+        if effective_season is None and parsed.ambiguous_number is not None:
             full_norm = normalize_title(raw_query)
-            if is_movie_part:  # "kgf 2" means "KGF Chapter 2"
-                part_number = number
-            elif any(s.get("normalized_title") == full_norm for s in all_shows):
+            if any(s.get("normalized_title") == full_norm for s in all_shows):
                 query_title_for_match = raw_query  # e.g. "Big Hero 6"
             else:
-                effective_season = number
+                effective_season = parsed.ambiguous_number
 
         # Score all shows
         scored_shows: List[tuple[Dict[str, Any], MatchScore]] = []
@@ -361,6 +359,48 @@ class SearchEngine:
             items=items,
             total_count=len(items),
             matched_show=top_show,
+        )
+
+    async def _part_search(
+        self,
+        parsed: ParsedQuery,
+        number: int,
+        shows: List[Dict[str, Any]],
+        filters: Dict[str, Any],
+    ) -> Optional[SearchResponse]:
+        """Find "KGF Chapter 2" files. The indexer drops "Chapter 2" from the show
+        name, so every chapter sits under one show and only the files can tell."""
+        base = compact_title(parsed.title)
+        base_norm = normalize_title(parsed.title)
+        if not base:
+            return None
+        matching = [
+            s for s in shows
+            if compact_title(s.get("normalized_title", "")) in (base, f"{base}{number}")
+            or s.get("normalized_title", "").startswith(f"{base_norm} ")
+        ]
+        marker = re.compile(rf"\b(?:chapter|chaptr|ch|part|pt) ?0?{number}\b|^{re.escape(base_norm)} {number}\b")
+        found: Dict[str, Dict[str, Any]] = {}
+        matched_show = None
+        for show in matching:
+            docs = await self.media_repo.find_media(show_id=show["show_id"], filters=filters, limit=500)
+            for m in docs:
+                if m.get("season_number") is not None or m.get("episode_number") is not None:
+                    continue
+                if m.get("part_number") == number or any(
+                    marker.search(normalize_title(m.get(key) or "")) for key in ("title", "original_filename")
+                ):
+                    found[m["media_id"]] = m
+                    matched_show = matched_show or show
+        if not found:
+            return None
+        items = self._media_docs_to_items(list(found.values()), base_score=1000.0)
+        return SearchResponse(
+            parsed=parsed,
+            mode="episodes",
+            items=items,
+            total_count=len(items),
+            matched_show=matched_show,
         )
 
     async def _fallback_media_search(

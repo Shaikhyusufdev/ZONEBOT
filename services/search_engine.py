@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -11,7 +12,7 @@ from database.seasons import SeasonRepository
 from database.shows import ShowRepository
 from services.fuzzy_matcher import MatchScore, score_title_match
 from services.query_parser import ParsedQuery, parse_query
-from services.title_normalizer import normalize_title
+from services.title_normalizer import compact_title, normalize_title
 
 
 @dataclass
@@ -71,6 +72,40 @@ def _freshness(docs: List[Dict[str, Any]]) -> bool:
     return False
 
 
+_RELEASE_TAIL = re.compile(r" (?:hdtc|hdts|hdcam|camrip|predvd|predvdrip)\b.*$")
+
+
+def _rank_tier(query: str, show: Dict[str, Any]) -> int:
+    """0 exact title, 1 title starts with query, 2 query inside title, 3 fuzzy only."""
+    q = normalize_title(query)
+    names = [show.get("normalized_title") or normalize_title(show.get("canonical_title", ""))]
+    names += [normalize_title(a) for a in show.get("aliases", [])]
+    best = 3
+    for name in names:
+        # "king hdtc cinevood" ranks as "king": drop the release tag and what follows
+        name = _RELEASE_TAIL.sub("", name)
+        if not q or not name:
+            continue
+        if name == q or compact_title(name) == compact_title(q):
+            return 0
+        if name.startswith(q + " "):
+            best = min(best, 1)
+        elif f" {q} " in f" {name} ":
+            best = min(best, 2)
+    return best
+
+
+def _is_part(show: Dict[str, Any], base: str, number: int) -> bool:
+    """True for "Base Chapter N", "Base Part N" or "Base N"."""
+    title = normalize_title(show.get("canonical_title", ""))
+    label = normalize_title(show.get("part_label") or "")
+    marker = rf"\b(?:chapter|part) {number}\b"
+    if re.search(marker, title) or re.search(marker, label):
+        return True
+    q = normalize_title(base)
+    return bool(q) and f"{title} ".startswith(f"{q} {number} ")
+
+
 class SearchEngine:
     """Combines query parsing, alias resolution, fuzzy matching, and strict constraint filtering."""
 
@@ -122,31 +157,34 @@ class SearchEngine:
         effective_episode = merged_filters.get("episode", parsed.episode)
 
         query_title_for_match = parsed.title
+        part_number = parsed.part_number
         if effective_season is None and parsed.ambiguous_number is not None:
-            # Check if full query with number is an exact/strong show title (e.g., "Big Hero 6")
+            number = parsed.ambiguous_number
+            base = compact_title(parsed.title)
+            # A series with this season wins over a movie part ("mirzapur 2")
+            has_season = any(
+                compact_title(s.get("normalized_title", "")) == base
+                and number in (s.get("available_seasons") or [])
+                for s in all_shows
+            )
+            is_movie_part = not has_season and any(
+                re.search(rf"\b(?:chapter|part) {number}\b", s.get("normalized_title", ""))
+                and compact_title(s.get("normalized_title", "")).startswith(base)
+                for s in all_shows
+            )
             full_norm = normalize_title(raw_query)
-            exact_with_num = any(s.get("normalized_title") == full_norm for s in all_shows)
-            if exact_with_num:
-                query_title_for_match = raw_query
+            if is_movie_part:  # "kgf 2" means "KGF Chapter 2"
+                part_number = number
+            elif any(s.get("normalized_title") == full_norm for s in all_shows):
+                query_title_for_match = raw_query  # e.g. "Big Hero 6"
             else:
-                effective_season = parsed.ambiguous_number
+                effective_season = number
 
         # Score all shows
         scored_shows: List[tuple[Dict[str, Any], MatchScore]] = []
         for show in all_shows:
-            # If part_number is requested (e.g. KGF Chapter 2), filter or penalize mismatched parts
-            if parsed.part_number is not None:
-                show_part = show.get("part_label") or ""
-                show_title = show.get("canonical_title") or ""
-                part_num_str = str(parsed.part_number)
-                has_part = (
-                    f"chapter {part_num_str}" in show_title.lower()
-                    or f"part {part_num_str}" in show_title.lower()
-                    or f"chapter {part_num_str}" in show_part.lower()
-                    or f"part {part_num_str}" in show_part.lower()
-                )
-                if not has_part:
-                    continue
+            if part_number is not None and not _is_part(show, query_title_for_match, part_number):
+                continue
 
             ms = score_title_match(
                 query_title=query_title_for_match,
@@ -160,7 +198,14 @@ class SearchEngine:
             ):
                 scored_shows.append((show, ms))
 
-        scored_shows.sort(key=lambda pair: (pair[1].combined_score, pair[0].get("search_count", 0)), reverse=True)
+        scored_shows.sort(
+            key=lambda pair: (
+                _rank_tier(query_title_for_match, pair[0]),
+                parsed.year is not None and pair[0].get("year") != parsed.year,
+                -pair[1].combined_score,
+                -pair[0].get("search_count", 0),
+            )
+        )
 
         # If no show matched, also search media directly (e.g., standalone unclassified or movie files)
         if not scored_shows:
@@ -172,11 +217,10 @@ class SearchEngine:
 
         # Check if multiple parts of same franchise exist (e.g. KGF Chapter 1 & KGF Chapter 2)
         if (
-            parsed.part_number is None
-            and effective_season is None
+            effective_season is None
             and effective_episode is None
             and len(scored_shows) > 1
-            and all(s.get("category") == "movie" for s, _ in scored_shows[:4])
+            and top_show.get("category") == "movie"
         ):
             # Group movies/parts that strongly match the base title
             strong_parts = [
@@ -189,6 +233,7 @@ class SearchEngine:
                     media_docs = await self.media_repo.find_media(show_id=s["show_id"], filters=merged_filters)
                     if not media_docs and merged_filters:
                         continue
+                    s_seasons = await self.seasons_repo.get_seasons_for_show(s["show_id"])
                     qualities = sorted({m.get("quality", "Unknown") for m in media_docs if m.get("quality")})
                     langs = sorted({m.get("language", "Unknown") for m in media_docs if m.get("language")})
                     items.append(
@@ -197,6 +242,7 @@ class SearchEngine:
                             title=s.get("canonical_title", ""),
                             show_id=s["show_id"],
                             part_label=s.get("part_label"),
+                            available_seasons=sorted((sn["season_number"] for sn in s_seasons), reverse=True),
                             year=s.get("year"),
                             language=", ".join(langs[:2]) if langs else None,
                             category=s.get("category", "movie"),
@@ -293,8 +339,8 @@ class SearchEngine:
                         raw=s,
                     )
                 )
-            # Shows that just received a new file (forward / post) come first.
-            items.sort(key=lambda it: it.is_new, reverse=True)
+            # Within the same rank, shows that just received a new file come first.
+            items.sort(key=lambda it: (_rank_tier(query_title_for_match, it.raw), not it.is_new))
             return SearchResponse(
                 parsed=parsed,
                 mode="shows" if items else "empty",

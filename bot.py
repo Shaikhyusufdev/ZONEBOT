@@ -7,6 +7,11 @@ from dotenv import load_dotenv
 
 load_dotenv()  # PC par .env ki values os.environ me bhi aayein (API_ID / API_HASH)
 
+import pyrogram.utils  # noqa: E402
+
+# Pyrogram 2.0.106 naye channel IDs (jaise -1004428407890) ko "Peer id invalid" bolta hai.
+pyrogram.utils.MIN_CHANNEL_ID = -1007852516352
+
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode

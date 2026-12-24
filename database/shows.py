@@ -116,7 +116,8 @@ class ShowRepository:
         for d in docs:
             nt = d.get("normalized_title", "") or ""
             names.append(nt)
-            if tokens and any(t in nt for t in tokens):
+            # compact check: "kgf" must also find "k g f" (from K.G.F file names)
+            if (tokens and any(t in nt for t in tokens)) or nt.replace(" ", "").startswith(q.replace(" ", "")):
                 picked[d["show_id"]] = d
         for _name, _score, idx in process.extract(q, names, scorer=fuzz.WRatio, limit=150, score_cutoff=60):
             picked.setdefault(docs[idx]["show_id"], docs[idx])
